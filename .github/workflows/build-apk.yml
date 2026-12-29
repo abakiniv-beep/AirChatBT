@@ -12,6 +12,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Fix escaped newlines
+        run: python3 -c "import pathlib; bs=(chr(92)+'n').encode(); nl=bytes([10]); [p.write_bytes(p.read_bytes().replace(bs, nl)) for p in pathlib.Path('.').rglob('*') if p.is_file() and '.git' not in p.parts and p.suffix in {'.kts','.kt','.xml','.properties'}]"
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
