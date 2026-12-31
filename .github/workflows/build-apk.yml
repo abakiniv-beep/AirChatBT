@@ -12,6 +12,58 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Fix newlines and encoding
+        run: |
+          python3 - <<'EOF'
+          import pathlib, re, sys
+
+          bs = (chr(92) + 'n').encode()
+          nl = bytes([10])
+
+          rev = {chr(i): bytes([i]) for i in range(0x80)}
+          for b in range(0x80, 0x100):
+              try:
+                  rev[bytes([b]).decode('cp1251')] = bytes([b])
+              except UnicodeDecodeError:
+                  pass
+              rev.setdefault(chr(b), bytes([b]))
+
+          markers = ('Р°', 'Рµ', 'Рё', 'Рѕ', 'СЂ', 'С‚', 'вЂ', 'рџ', 'вљ')
+          failed = []
+
+          for p in pathlib.Path('.').rglob('*'):
+              if p.is_file() and '.git' not in p.parts and p.suffix in {'.kts', '.kt', '.xml', '.properties'}:
+                  raw = p.read_bytes().replace(bs, nl).replace(b'\r\n', nl)
+                  text = raw.decode('utf-8')
+                  if any(m in text for m in markers):
+                      out_lines = []
+                      fixed_count = 0
+                      for line in text.split('\n'):
+                          if any(ord(c) >= 0x80 for c in line):
+                              candidate = re.sub(r'Р[\u0098\ufffd?](?=[РСувВ])', 'Р\u0098', line)
+                              candidate = candidate.replace('Р\ufffd', 'Р\u0098')
+                              try:
+                                  decoded = b''.join(rev[c] for c in candidate).decode('utf-8')
+                                  out_lines.append(decoded)
+                                  fixed_count += 1
+                              except Exception as e:
+                                  failed.append(f'{p}: {e} | {repr(line[:120])}')
+                                  out_lines.append(line)
+                          else:
+                              out_lines.append(line)
+                      text = '\n'.join(out_lines)
+                      print(f'FIXED {fixed_count} lines in {p}')
+                  p.write_text(text, encoding='utf-8')
+
+          if failed:
+              print('FAILED LINES:')
+              for item in failed[:20]:
+                  print(' ', item)
+              sys.exit(1)
+
+          print('VERIFY: ALL FILES CLEAN UTF-8!')
+          EOF
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
