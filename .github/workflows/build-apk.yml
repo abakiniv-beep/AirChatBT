@@ -1,4 +1,4 @@
-name: Build AirChat BT APK
+name: Build AirChat APK
 
 on:
   push:
@@ -12,98 +12,255 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Fix newlines and encoding
+      - name: Apply AirChat 1.0.1 Redesign
         run: |
           python3 - <<'EOF'
-          import pathlib, re, sys
+          import pathlib, re
 
-          bs = (chr(92) + 'n').encode()
-          nl = bytes([10])
-
+          # 0. Fix escaped newlines & cp1251 if any
+          bs, nl = (chr(92) + 'n').encode(), bytes([10])
           rev = {chr(i): bytes([i]) for i in range(0x80)}
           for b in range(0x80, 0x100):
-              try:
-                  rev[bytes([b]).decode('cp1251')] = bytes([b])
-              except UnicodeDecodeError:
-                  pass
+              try: rev[bytes([b]).decode('cp1251')] = bytes([b])
+              except UnicodeDecodeError: pass
               rev.setdefault(chr(b), bytes([b]))
-
           markers = ('Р°', 'Рµ', 'Рё', 'Рѕ', 'СЂ', 'С‚', 'вЂ', 'рџ', 'вљ')
-          failed = []
-
           for p in pathlib.Path('.').rglob('*'):
               if p.is_file() and '.git' not in p.parts and p.suffix in {'.kts', '.kt', '.xml', '.properties'}:
-                  raw = p.read_bytes().replace(bs, nl).replace(b'\r\n', nl)
-                  text = raw.decode('utf-8')
+                  text = p.read_bytes().replace(bs, nl).replace(b'\r\n', nl).decode('utf-8')
                   if any(m in text for m in markers):
-                      out_lines = []
-                      for line in text.split('\n'):
-                          if any(ord(c) >= 0x80 for c in line):
-                              candidate = re.sub(r'Р[\u0098\ufffd?](?=[РСувВ])', 'Р\u0098', line)
-                              candidate = candidate.replace('Р\ufffd', 'Р\u0098')
-                              try:
-                                  out_lines.append(b''.join(rev[c] for c in candidate).decode('utf-8'))
-                              except Exception as e:
-                                  failed.append(f'{p}: {e} | {repr(line[:120])}')
-                                  out_lines.append(line)
-                          else:
-                              out_lines.append(line)
-                      text = '\n'.join(out_lines)
+                      out = []
+                      for ln in text.split('\n'):
+                          if any(ord(c) >= 0x80 for c in ln):
+                              c = re.sub(r'Р[\u0098\ufffd?](?=[РСувВ])', 'Р\u0098', ln).replace('Р\ufffd', 'Р\u0098')
+                              out.append(b''.join(rev[x] for x in c).decode('utf-8'))
+                          else: out.append(ln)
+                      text = '\n'.join(out)
                   p.write_text(text, encoding='utf-8')
 
-          if failed:
-              for item in failed[:20]:
-                  print('FAILED:', item)
-              sys.exit(1)
-          print('VERIFY: ALL FILES CLEAN UTF-8!')
-          EOF
+          # 1. Version 1.0.1 + clean brand name + pure OLED black window
+          gp = pathlib.Path('app/build.gradle.kts')
+          g = re.sub(r'versionCode\s*=\s*\d+', 'versionCode = 6', gp.read_text(encoding='utf-8'))
+          gp.write_text(re.sub(r'versionName\s*=\s*"[^"]+"', 'versionName = "1.0.1"', g), encoding='utf-8')
 
-      - name: Patch v4 Models and MainScreen
-        run: |
-          python3 - <<'EOF'
-          import pathlib
+          sp = pathlib.Path('app/src/main/res/values/strings.xml')
+          sp.write_text(re.sub(r'>AirChat[^<]*<', '>AirChat<', sp.read_text(encoding='utf-8')), encoding='utf-8')
 
+          tp = pathlib.Path('app/src/main/res/values/themes.xml')
+          tp.write_text(tp.read_text(encoding='utf-8').replace('#0B0F14', '#000000'), encoding='utf-8')
+
+          # 2. Refined editorial palette in Models.kt (+ keep relay/gateway fields)
           mp = pathlib.Path('app/src/main/java/com/airchat/bt/data/Models.kt')
           m = mp.read_text(encoding='utf-8')
           if 'relayEnabled' not in m:
-              m = m.replace(
-                  'val defaultTtlSec: Int = 0',
-                  'val defaultTtlSec: Int = 0,\n    val relayEnabled: Boolean = true,\n    val relayUrl: String = "https://ntfy.sh"'
+              m = m.replace('val defaultTtlSec: Int = 0', 'val defaultTtlSec: Int = 0,\n    val relayEnabled: Boolean = true,\n    val relayUrl: String = "https://ntfy.sh"')
+          if 'gatewayEnabled' not in m:
+              m = m.replace('val relayUrl: String = "https://ntfy.sh"', 'val relayUrl: String = "https://ntfy.sh",\n    val gatewayEnabled: Boolean = true')
+          new_accents = '''enum class ThemeAccent(val label: String, val hex: Long, val dimHex: Long, val bubbleHex: Long) {
+              TEAL("Сапфир", 0xFF3B82F6, 0xFF1E3A5F, 0xFF1D4E89),
+              VIOLET("Индиго", 0xFF818CF8, 0xFF312E81, 0xFF3730A3),
+              BLUE("Изумруд", 0xFF10B981, 0xFF064E3B, 0xFF0F5441),
+              PINK("Коралл", 0xFFFB7185, 0xFF881337, 0xFF6E2434),
+              AMBER("Графит", 0xFFE4E4E7, 0xFF27272A, 0xFF2D2D35)
+          }'''
+          m = re.sub(r'enum class ThemeAccent\(.*?\n\}', new_accents, m, flags=re.S)
+          new_pal = 'val AvatarPalette: List<Long> = listOf(\n    0xFF3B82F6, 0xFF6366F1, 0xFF8B5CF6, 0xFFEC4899,\n    0xFFF97316, 0xFF10B981, 0xFFEF4444, 0xFF0EA5E9\n)'
+          m = re.sub(r'val AvatarPalette: List<Long> = listOf\(.*?\)', new_pal, m, flags=re.S)
+          mp.write_text(m, encoding='utf-8')
+
+          # 3. Preserve v5 protocol/store/relay/ble/vm/activity upgrades
+          bp = pathlib.Path('app/src/main/java/com/airchat/bt/ble/BleProtocol.kt')
+          b = bp.read_text(encoding='utf-8')
+          if 'MESH_SEALED' not in b:
+              bp.write_text(b.replace('const val MESH_BROADCAST: Byte = 0x0F', 'const val MESH_BROADCAST: Byte = 0x0F\n    const val MESH_SEALED: Byte = 0x10\n    const val MESH_GATEWAY: Byte = 0x11'), encoding='utf-8')
+
+          lp = pathlib.Path('app/src/main/java/com/airchat/bt/data/LocalStore.kt')
+          ls = lp.read_text(encoding='utf-8')
+          if 'gateway_enabled' not in ls:
+              ls = ls.replace('relayUrl = prefs.getString("relay_url", "https://ntfy.sh") ?: "https://ntfy.sh"', 'relayUrl = prefs.getString("relay_url", "https://ntfy.sh") ?: "https://ntfy.sh",\n            gatewayEnabled = prefs.getBoolean("gateway_enabled", true)')
+              ls = ls.replace('fun updateRelayEnabled(enabled: Boolean) {', 'fun updateGatewayEnabled(enabled: Boolean) { prefs.edit().putBoolean("gateway_enabled", enabled).apply(); _settings.value = loadSettings() }\n\n    fun updateRelayEnabled(enabled: Boolean) {')
+              lp.write_text(ls, encoding='utf-8')
+
+          # 4. Write pure OLED Obsidian Theme.kt
+          pathlib.Path('app/src/main/java/com/airchat/bt/ui/Theme.kt').write_text('''package com.airchat.bt.ui
+
+          import androidx.compose.animation.animateColorAsState
+          import androidx.compose.animation.core.FastOutSlowInEasing
+          import androidx.compose.animation.core.tween
+          import androidx.compose.foundation.Canvas
+          import androidx.compose.material3.MaterialTheme
+          import androidx.compose.material3.darkColorScheme
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.geometry.Offset
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.graphics.Path
+          import androidx.compose.ui.graphics.drawscope.Stroke
+          import androidx.compose.ui.graphics.luminance
+          import com.airchat.bt.data.ChatWallpaper
+          import com.airchat.bt.data.ThemeAccent
+          import kotlin.math.sin
+
+          object AppColors {
+              val Bg = Color(0xFF000000)
+              val Surface = Color(0xFF111114)
+              val Elevated = Color(0xFF1A1A1F)
+              val Border = Color(0x12FFFFFF)
+              val Hairline = Color(0x14FFFFFF)
+              val IncomingBubble = Color(0xFF1C1C22)
+              val TextPrimary = Color(0xFFF5F5F7)
+              val TextSecondary = Color(0xFF9898A0)
+              val TextMuted = Color(0xFF63636B)
+              val Online = Color(0xFF30D158)
+              val Danger = Color(0xFFFF453A)
+              val Warning = Color(0xFFFF9F0A)
+          }
+
+          val LocalAccent = compositionLocalOf { Color(ThemeAccent.TEAL.hex) }
+          val LocalAccentDim = compositionLocalOf { Color(ThemeAccent.TEAL.dimHex) }
+          val LocalOutgoingBubble = compositionLocalOf { Color(ThemeAccent.TEAL.bubbleHex) }
+          val LocalOnAccent = compositionLocalOf { Color.White }
+
+          @Composable
+          fun AirChatTheme(accent: ThemeAccent = ThemeAccent.TEAL, content: @Composable () -> Unit) {
+              val animAccent by animateColorAsState(Color(accent.hex), tween(340, easing = FastOutSlowInEasing), label = "a")
+              val animDim by animateColorAsState(Color(accent.dimHex), tween(340, easing = FastOutSlowInEasing), label = "d")
+              val animBubble by animateColorAsState(Color(accent.bubbleHex), tween(340, easing = FastOutSlowInEasing), label = "b")
+              val onAccent = if (animAccent.luminance() > 0.55f) Color(0xFF0B0B0D) else Color.White
+              val scheme = darkColorScheme(
+                  primary = animAccent, onPrimary = onAccent, secondary = animAccent,
+                  background = AppColors.Bg, onBackground = AppColors.TextPrimary,
+                  surface = AppColors.Surface, onSurface = AppColors.TextPrimary,
+                  surfaceVariant = AppColors.Elevated, onSurfaceVariant = AppColors.TextSecondary,
+                  error = AppColors.Danger, outline = AppColors.Border
               )
-              mp.write_text(m, encoding='utf-8')
-              print('PATCHED Models.kt')
+              CompositionLocalProvider(LocalAccent provides animAccent, LocalAccentDim provides animDim, LocalOutgoingBubble provides animBubble, LocalOnAccent provides onAccent) {
+                  MaterialTheme(colorScheme = scheme, content = content)
+              }
+          }
 
-          sp = pathlib.Path('app/src/main/java/com/airchat/bt/ui/MainScreen.kt')
-          s = sp.read_text(encoding='utf-8')
-          bad = (
-              '    onWipeAll: () -> Unit,\n'
-              '    relayOnline: Boolean = false,\n'
-              '    onRelayToggle: (Boolean) -> Unit = {},\n'
-              '    onRelayUrlChange: (String) -> Unit = {},\n'
-              '    relayOnline: Boolean = false,'
-          )
-          good = (
-              '    onWipeAll: () -> Unit,\n'
-              '    relayOnline: Boolean = false,'
-          )
-          if bad in s:
-              s = s.replace(bad, good, 1)
-              print('REMOVED DUPES FROM MainScreen')
+          @Composable
+          fun ChatWallpaperBackground(wallpaper: ChatWallpaper, accent: Color, modifier: Modifier = Modifier) {
+              if (wallpaper == ChatWallpaper.NONE) return
+              Canvas(modifier = modifier) {
+                  val w = size.width; val h = size.height
+                  when (wallpaper) {
+                      ChatWallpaper.NONE -> Unit
+                      ChatWallpaper.DOTS -> {
+                          val c = Color.White.copy(alpha = 0.042f); var y = 24f
+                          while (y < h) { var x = 24f; while (x < w) { drawCircle(c, 1.8f, Offset(x, y)); x += 48f }; y += 48f }
+                      }
+                      ChatWallpaper.GRID -> {
+                          val c = Color.White.copy(alpha = 0.03f); var x = 0f
+                          while (x < w) { drawLine(c, Offset(x, 0f), Offset(x, h), 1f); x += 64f }
+                          var y = 0f; while (y < h) { drawLine(c, Offset(0f, y), Offset(w, y), 1f); y += 64f }
+                      }
+                      ChatWallpaper.STARS -> {
+                          for (i in 0 until 50) {
+                              val sx = ((i * 7919 + 137) % 1000) / 1000f * w
+                              val sy = ((i * 4241 + 911) % 1000) / 1000f * h
+                              drawCircle(if (i % 4 == 0) accent.copy(0.09f) else Color.White.copy(0.045f), if (i % 6 == 0) 2.6f else 1.5f, Offset(sx, sy))
+                          }
+                      }
+                      ChatWallpaper.WAVES -> {
+                          val c = Color.White.copy(alpha = 0.032f); var yb = 48f
+                          while (yb < h + 48f) {
+                              val path = Path().apply { moveTo(0f, yb); var x = 0f; while (x <= w + 24f) { lineTo(x, yb + sin((x / 110f) + yb * 0.018f) * 12f); x += 24f } }
+                              drawPath(path, c, style = Stroke(1.2f)); yb += 68f
+                          }
+                      }
+                  }
+              }
+          }
+          ''', encoding='utf-8')
 
-          idx = s.find('private fun SettingsSheet(')
+          # 5. Redesign Components.kt (gradient monogram avatars, sleek obsidian radar, clean UI)
+          cp = pathlib.Path('app/src/main/java/com/airchat/bt/ui/Components.kt')
+          c = cp.read_text(encoding='utf-8')
+          new_avatar = '''@Composable
+          fun UserAvatar(
+              emoji: String,
+              colorIndex: Int,
+              size: Dp = 48.dp,
+              online: Boolean = false,
+              showStatusDot: Boolean = false,
+              label: String? = null
+          ) {
+              val base = avatarColor(colorIndex)
+              val deep = Color((base.red * 0.58f).coerceIn(0f, 1f), (base.green * 0.58f).coerceIn(0f, 1f), (base.blue * 0.66f).coerceIn(0f, 1f), 1f)
+              val initial = label?.trim()?.firstOrNull { it.isLetterOrDigit() }?.uppercase()
+              Box(modifier = Modifier.size(size), contentAlignment = Alignment.Center) {
+                  Box(
+                      modifier = Modifier.fillMaxSize().clip(CircleShape).background(Brush.linearGradient(listOf(base, deep))),
+                      contentAlignment = Alignment.Center
+                  ) {
+                      if (initial != null) Text(initial, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = (size.value * 0.42f).sp)
+                      else Text(emoji, fontSize = (size.value * 0.44f).sp)
+                  }
+                  if (showStatusDot) {
+                      Box(
+                          modifier = Modifier.align(Alignment.BottomEnd).size((size.value * 0.28f).dp.coerceAtLeast(11.dp))
+                              .clip(CircleShape).background(AppColors.Bg).padding(2.dp)
+                              .clip(CircleShape).background(if (online) AppColors.Online else AppColors.TextMuted)
+                      )
+                  }
+              }
+          }'''
+          c = re.sub(r'@Composable\s+fun UserAvatar\(.*?\n\}\n(?=\s*@Composable\s+fun SignalBars)', new_avatar + '\n', c, flags=re.S)
+          c = c.replace('.background(AppColors.Surface)\n            .border(1.dp, AppColors.Border, RoundedCornerShape(22.dp))', '.background(Brush.radialGradient(listOf(Color(0xFF17171D), Color(0xFF0A0A0D))))')
+          c = c.replace('accent.copy(alpha = 0.22f)', 'accent.copy(alpha = 0.14f)')
+          c = c.replace('UserAvatar(emoji = myEmoji, colorIndex = myColorIndex, size = 46.dp, online = isScanning, showStatusDot = true)', 'UserAvatar(emoji = myEmoji, colorIndex = myColorIndex, size = 42.dp, online = isScanning, showStatusDot = true)')
+          c = c.replace('UserAvatar(\n                    emoji = dev.emoji,\n                    colorIndex = dev.colorIndex,\n                    size = 36.dp,\n                    online = dev.isConnected,\n                    showStatusDot = true\n                )', 'UserAvatar(emoji = dev.emoji, colorIndex = dev.colorIndex, size = 36.dp, online = dev.isConnected, showStatusDot = true, label = dev.displayName)')
+          c = c.replace('AirChat BT v3 защищён', 'AirChat защищён')
+          c = c.replace('.border(1.dp, AppColors.Border, CircleShape)', '')
+          cp.write_text(c, encoding='utf-8')
+
+          # 6. Redesign MainScreen.kt (editorial header, borderless TG rows, clean accent contrast, v1.0.1 footer)
+          msp = pathlib.Path('app/src/main/java/com/airchat/bt/ui/MainScreen.kt')
+          ms = msp.read_text(encoding='utf-8')
+          bad = '    onWipeAll: () -> Unit,\n    relayOnline: Boolean = false,\n    onRelayToggle: (Boolean) -> Unit = {},\n    onRelayUrlChange: (String) -> Unit = {},\n    relayOnline: Boolean = false,'
+          if bad in ms: ms = ms.replace(bad, '    onWipeAll: () -> Unit,\n    relayOnline: Boolean = false,', 1)
+          idx = ms.find('private fun SettingsSheet(')
           if idx != -1:
-              end_paren = s.find(') {', idx)
-              sig = s[idx:end_paren]
+              ep = ms.find(') {', idx); sig = ms[idx:ep]
               if 'relayOnline:' not in sig:
-                  new_sig = sig.replace(
-                      '    onWipeAll: () -> Unit',
-                      '    onWipeAll: () -> Unit,\n    relayOnline: Boolean = false,\n    onRelayToggle: (Boolean) -> Unit = {},\n    onRelayUrlChange: (String) -> Unit = {}',
-                      1
-                  )
-                  s = s[:idx] + new_sig + s[end_paren:]
-                  print('ADDED RELAY PARAMS TO SettingsSheet')
+                  sig = sig.replace('    onWipeAll: () -> Unit', '    onWipeAll: () -> Unit,\n    relayOnline: Boolean = false,\n    onRelayToggle: (Boolean) -> Unit = {},\n    onRelayUrlChange: (String) -> Unit = {}', 1)
+              ms = ms[:idx] + sig + ms[ep:]
+          ms = re.sub(r'AirChat BT v\d+', 'AirChat', ms)
+          ms = ms.replace('Color(0xFF061314)', 'LocalOnAccent.current')
+          ms = ms.replace('NavigationBar(containerColor = AppColors.Surface, tonalElevation = 0.dp)', 'HorizontalDivider(color = AppColors.Hairline, thickness = 0.5.dp)\n            NavigationBar(containerColor = Color(0xFF09090B), tonalElevation = 0.dp)')
+          ms = ms.replace('indicatorColor = accent.copy(alpha = 0.15f),', 'indicatorColor = Color.Transparent,')
+          ms = ms.replace('UserAvatar(profile.emoji, profile.colorIndex, size = 34.dp, online = bluetoothEnabled && permissionsGranted, showStatusDot = true)', 'UserAvatar(profile.emoji, profile.colorIndex, size = 34.dp, online = bluetoothEnabled && permissionsGranted, showStatusDot = true, label = profile.nickname)')
+          ms = ms.replace('UserAvatar(if (device.isAirChatPeer) device.emoji else if (device.isBonded) "🎧" else "📡", device.colorIndex, 44.dp, device.isConnected, device.isAirChatPeer)', 'UserAvatar(if (device.isAirChatPeer) device.emoji else if (device.isBonded) "🎧" else "📡", device.colorIndex, 44.dp, device.isConnected, device.isAirChatPeer, label = if (device.isAirChatPeer) device.displayName else null)')
+          ms = ms.replace('UserAvatar(peer.emoji, peer.colorIndex, 48.dp, online, true)', 'UserAvatar(peer.emoji, peer.colorIndex, 48.dp, online, true, label = peer.nickname)')
+          ms = ms.replace('UserAvatar(m.emoji, m.colorIndex, size = 30.dp)', 'UserAvatar(m.emoji, m.colorIndex, size = 30.dp, label = m.nickname)')
+          ms = ms.replace('.border(1.dp, if (device.isConnected) accent.copy(alpha = 0.45f) else if (device.isAirChatPeer) accent.copy(alpha = 0.2f) else AppColors.Border, RoundedCornerShape(16.dp))', '')
+          ms = ms.replace('.clip(RoundedCornerShape(16.dp))\n            .background(AppColors.Surface)\n            .border(1.dp, AppColors.Border, RoundedCornerShape(16.dp))\n            .clickable(onClick = onClick)\n            .padding(14.dp),', '.clickable(onClick = onClick)\n            .padding(horizontal = 4.dp, vertical = 12.dp),')
+          ms = ms.replace('.border(1.dp, if (m.isMine) accent.copy(alpha = 0.28f) else AppColors.Border, RoundedCornerShape(16.dp))', '')
+          ms = ms.replace('ConversationRow(peer, peer.peerId in connectedPeerIds, onClick = { onPeerClick(peer) }, modifier = Modifier.animateItem())', 'ConversationRow(peer, peer.peerId in connectedPeerIds, onClick = { onPeerClick(peer) }, modifier = Modifier.animateItem())\n                HorizontalDivider(color = AppColors.Hairline, thickness = 0.5.dp, modifier = Modifier.padding(start = 64.dp))')
+          ms = ms.replace('Text("Экстренная очистка", color = AppColors.Danger, fontWeight = FontWeight.Bold, fontSize = 14.sp)', 'Text("Экстренная очистка", color = AppColors.Danger, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)')
+          if 'AirChat • Версия 1.0.1' not in ms:
+              ms = ms.replace('Text("Мгновенно сотрёт все чаты, эфир и файлы", color = AppColors.TextSecondary, fontSize = 12.sp)\n                }\n            }', 'Text("Мгновенно сотрёт все чаты, эфир и файлы", color = AppColors.TextSecondary, fontSize = 12.sp)\n                }\n            }\n            Box(modifier = Modifier.fillMaxWidth().padding(top = 8.dp), contentAlignment = Alignment.Center) { Text("AirChat • Версия 1.0.1", color = AppColors.TextMuted, fontSize = 12.sp) }')
+          msp.write_text(ms, encoding='utf-8')
 
-          sp.write_text(s, encoding='utf-8')
+          # 7. Redesign ChatScreen.kt (borderless Telegram bubbles, crisp contrast, softer corners)
+          csp = pathlib.Path('app/src/main/java/com/airchat/bt/ui/ChatScreen.kt')
+          cs = csp.read_text(encoding='utf-8')
+          cs = cs.replace('Color(0xFF061314)', 'LocalOnAccent.current')
+          cs = cs.replace('RoundedCornerShape(18.dp, 18.dp, if (outgoing) 4.dp else 18.dp, if (outgoing) 18.dp else 4.dp)', 'RoundedCornerShape(20.dp, 20.dp, if (outgoing) 5.dp else 20.dp, if (outgoing) 20.dp else 5.dp)')
+          cs = cs.replace('.border(1.dp, if (msg.isDeleted) AppColors.Border else if (outgoing) accent.copy(alpha = 0.28f) else AppColors.Border, bubbleShape)', '')
+          cs = cs.replace('.border(1.dp, AppColors.Border, RoundedCornerShape(22.dp))', '')
+          cs = cs.replace('UserAvatar(peer.emoji, peer.colorIndex, 38.dp, online, true)', 'UserAvatar(peer.emoji, peer.colorIndex, 38.dp, online, true, label = peer.nickname)')
+          cs = cs.replace('UserAvatar(peer.emoji, peer.colorIndex, 36.dp, online, true)', 'UserAvatar(peer.emoji, peer.colorIndex, 36.dp, online, true, label = peer.nickname)')
+          cs = cs.replace('colors = TopAppBarDefaults.topAppBarColors(containerColor = AppColors.Surface)', 'colors = TopAppBarDefaults.topAppBarColors(containerColor = Color(0xFF0A0A0D))')
+          cs = cs.replace('Modifier.background(AppColors.Surface)', 'Modifier.background(Color(0xFF0A0A0D))')
+          csp.write_text(cs, encoding='utf-8')
+
+          # 8. MessengerService.kt clean brand title
+          svp = pathlib.Path('app/src/main/java/com/airchat/bt/service/MessengerService.kt')
+          svp.write_text(re.sub(r'AirChat BT v\d+ активен', 'AirChat работает', svp.read_text(encoding='utf-8')), encoding='utf-8')
+
+          print('AIRCHAT 1.0.1 REDESIGN APPLIED!')
           EOF
 
       - name: Set up JDK 17
@@ -126,12 +283,12 @@ jobs:
       - name: Build Debug APK
         run: gradle assembleDebug --stacktrace
 
-      - name: Rename APK to v4
-        run: cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/AirChat-BT-v4.apk
+      - name: Rename APK to 1.0.1
+        run: cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/AirChat-1.0.1.apk
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: AirChat-BT-v4
-          path: app/build/outputs/apk/debug/AirChat-BT-v4.apk
+          name: AirChat-1.0.1
+          path: app/build/outputs/apk/debug/AirChat-1.0.1.apk
           if-no-files-found: error
