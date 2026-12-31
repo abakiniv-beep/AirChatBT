@@ -1,1 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>\n<paths>\n    <files-path name="media" path="media/" />\n</paths>
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <files-path name="media" path="media/" />
+</paths>

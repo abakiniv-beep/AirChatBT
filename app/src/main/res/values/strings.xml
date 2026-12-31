@@ -1,1 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <string name="app_name">AirChat BT</string>\n</resources>
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AirChat BT v3</string>
+</resources>

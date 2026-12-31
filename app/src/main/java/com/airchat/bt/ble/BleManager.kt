@@ -1,1 +1,1145 @@
-package com.airchat.bt.ble\n\nimport android.annotation.SuppressLint\nimport android.bluetooth.*\nimport android.bluetooth.le.*\nimport android.content.Context\nimport android.os.Build\nimport android.os.ParcelUuid\nimport com.airchat.bt.crypto.CryptoManager\nimport com.airchat.bt.data.*\nimport kotlinx.coroutines.*\nimport kotlinx.coroutines.flow.MutableStateFlow\nimport kotlinx.coroutines.flow.StateFlow\nimport kotlinx.coroutines.flow.asStateFlow\nimport kotlinx.coroutines.sync.Mutex\nimport kotlinx.coroutines.sync.withLock\nimport org.json.JSONObject\nimport java.io.File\nimport java.io.FileInputStream\nimport java.io.RandomAccessFile\nimport java.nio.ByteBuffer\nimport java.util.UUID\nimport java.util.concurrent.ConcurrentHashMap\nimport java.util.concurrent.atomic.AtomicBoolean\nimport java.util.concurrent.atomic.AtomicInteger\n\n@SuppressLint("MissingPermission")\nclass BleManager private constructor(context: Context) {\n    private val appContext = context.applicationContext\n    private val store = LocalStore.getInstance(appContext)\n    private val crypto = CryptoManager(appContext)\n    private val btManager = appContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager\n    private val adapter: BluetoothAdapter? get() = btManager?.adapter\n\n    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)\n\n    private var gattServer: BluetoothGattServer? = null\n    private var txChar: BluetoothGattCharacteristic? = null\n    private var scanner: BluetoothLeScanner? = null\n    private var advertiser: BluetoothLeAdvertiser? = null\n    private var pruneJob: Job? = null\n\n    private val scanMap = ConcurrentHashMap<String, NearbyDevice>()\n    private val linksByAddr = ConcurrentHashMap<String, BleLink>()\n    private val peerToAddr = ConcurrentHashMap<String, String>()\n    private val incomingFiles = ConcurrentHashMap<String, IncomingFileState>()\n    private val retryCounts = ConcurrentHashMap<String, Int>()\n    private val typingJobs = ConcurrentHashMap<String, Job>()\n\n    private val _nearbyDevices = MutableStateFlow<List<NearbyDevice>>(emptyList())\n    val nearbyDevices: StateFlow<List<NearbyDevice>> = _nearbyDevices.asStateFlow()\n\n    private val _connectedPeerIds = MutableStateFlow<Set<String>>(emptySet())\n    val connectedPeerIds: StateFlow<Set<String>> = _connectedPeerIds.asStateFlow()\n\n    private val _connectingAddresses = MutableStateFlow<Set<String>>(emptySet())\n    val connectingAddresses: StateFlow<Set<String>> = _connectingAddresses.asStateFlow()\n\n    private val _typingPeerIds = MutableStateFlow<Set<String>>(emptySet())\n    val typingPeerIds: StateFlow<Set<String>> = _typingPeerIds.asStateFlow()\n\n    private val _transferProgress = MutableStateFlow<Map<String, Float>>(emptyMap())\n    val transferProgress: StateFlow<Map<String, Float>> = _transferProgress.asStateFlow()\n\n    private val _bluetoothEnabled = MutableStateFlow(adapter?.isEnabled == true)\n    val bluetoothEnabled: StateFlow<Boolean> = _bluetoothEnabled.asStateFlow()\n\n    private val _isScanning = MutableStateFlow(false)\n    val isScanning: StateFlow<Boolean> = _isScanning.asStateFlow()\n\n    private val _isAdvertising = MutableStateFlow(false)\n    val isAdvertising: StateFlow<Boolean> = _isAdvertising.asStateFlow()\n\n    private val _lastError = MutableStateFlow<String?>(null)\n    val lastError: StateFlow<String?> = _lastError.asStateFlow()\n\n    var onIncomingMessage: ((ChatMessage, String) -> Unit)? = null\n\n    private class IncomingFileState(\n        val msgId: String,\n        val peerId: String,\n        val file: File,\n        val fileName: String,\n        val mimeType: String,\n        val expectedSize: Long,\n        val isImage: Boolean,\n        val timestamp: Long,\n        var receivedBytes: Long = 0L\n    )\n\n    private class BleLink(\n        val address: String,\n        val device: BluetoothDevice,\n        val isServer: Boolean,\n        var gatt: BluetoothGatt? = null\n    ) {\n        val reassembler = FrameReassembler()\n        val writeMutex = Mutex()\n        val seqCounter = AtomicInteger(1)\n        val servicesTriggered = AtomicBoolean(false)\n\n        @Volatile var mtu: Int = 23\n        @Volatile var ready: Boolean = false\n        @Volatile var peerId: String? = null\n        @Volatile var sharedKey: ByteArray? = null\n        @Volatile var rxChar: BluetoothGattCharacteristic? = null\n\n        @Volatile var pendingWrite: CompletableDeferred<Int>? = null\n        @Volatile var pendingDesc: CompletableDeferred<Int>? = null\n        @Volatile var pendingNotify: CompletableDeferred<Int>? = null\n\n        fun nextSeq(): Int = seqCounter.getAndIncrement() and 0xFFFF\n    }\n\n    fun clearError() {\n        _lastError.value = null\n    }\n\n    fun refreshBluetoothState() {\n        _bluetoothEnabled.value = adapter?.isEnabled == true\n    }\n\n    fun startAll() {\n        refreshBluetoothState()\n        val bt = adapter\n        if (bt == null || !bt.isEnabled) {\n            _lastError.value = "Bluetooth РІС‹РєР»СЋС‡РµРЅ"\n            return\n        }\n        if (!PermissionHelper.hasAllCore(appContext)) return\n        startServer()\n        startScan()\n        seedBondedDevices()\n        startPruneLoop()\n    }\n\n    fun stopAll() {\n        pruneJob?.cancel()\n        pruneJob = null\n        stopScan()\n        stopAdvertising()\n        linksByAddr.values.toList().forEach { closeLink(it) }\n        linksByAddr.clear()\n        peerToAddr.clear()\n        _connectedPeerIds.value = emptySet()\n        _connectingAddresses.value = emptySet()\n        try {\n            gattServer?.close()\n        } catch (_: Exception) {}\n        gattServer = null\n        txChar = null\n    }\n\n    fun refreshAdvertisingForProfile() {\n        if (adapter?.isEnabled == true && PermissionHelper.hasAdvertise(appContext)) {\n            stopAdvertising()\n            startAdvertising()\n        }\n        val p = store.profile.value\n        val json = JSONObject()\n            .put("nickname", p.nickname)\n            .put("color", p.colorIndex)\n            .put("emoji", p.emoji)\n            .toString()\n            .toByteArray(Charsets.UTF_8)\n        linksByAddr.values.filter { it.ready && it.sharedKey != null }.forEach { link ->\n            scope.launch {\n                val enc = crypto.encrypt(link.sharedKey!!, json)\n                sendFrame(link, FrameType.ENC_PROFILE, enc)\n            }\n        }\n    }\n\n    fun forceRefreshScan() {\n        seedBondedDevices()\n        if (!_isScanning.value && adapter?.isEnabled == true && PermissionHelper.hasScan(appContext)) {\n            startScan()\n        }\n        emitNearby()\n    }\n\n    private fun startPruneLoop() {\n        pruneJob?.cancel()\n        pruneJob = scope.launch {\n            while (isActive) {\n                delay(5000L)\n                val now = System.currentTimeMillis()\n                var changed = false\n                scanMap.entries.removeAll { (_, d) ->\n                    val expired = !d.isConnected && !d.isBonded && now - d.lastSeen > 30_000L\n                    if (expired) changed = true\n                    expired\n                }\n                if (changed) emitNearby()\n            }\n        }\n    }\n\n    private fun seedBondedDevices() {\n        if (!PermissionHelper.hasConnect(appContext)) return\n        val bt = adapter ?: return\n        try {\n            bt.bondedDevices?.forEach { dev ->\n                val resolved = DeviceNameResolver.resolve(dev, null, true)\n                val existing = scanMap[dev.address]\n                scanMap[dev.address] = NearbyDevice(\n                    address = dev.address,\n                    displayName = existing?.takeIf { it.isAirChatPeer }?.displayName ?: resolved.displayName,\n                    peerId = existing?.peerId,\n                    colorIndex = existing?.colorIndex ?: resolved.colorIndex,\n                    emoji = existing?.emoji ?: "рџЋ§",\n                    rssi = existing?.rssi ?: -60,\n                    isAirChatPeer = existing?.isAirChatPeer ?: false,\n                    isBonded = true,\n                    isConnected = linksByAddr[dev.address]?.ready == true,\n                    deviceHint = existing?.takeIf { it.isAirChatPeer }?.deviceHint ?: "РЎРѕРїСЂСЏР¶РµРЅРѕ вЂў ${resolved.hint}",\n                    lastSeen = System.currentTimeMillis()\n                )\n            }\n            emitNearby()\n        } catch (_: SecurityException) {}\n    }\n\n    private fun startServer() {\n        if (gattServer != null || !PermissionHelper.hasConnect(appContext)) return\n        try {\n            val server = btManager?.openGattServer(appContext, serverCallback) ?: return\n            val service = BluetoothGattService(BleConstants.SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)\n            val rx = BluetoothGattCharacteristic(\n                BleConstants.RX_CHAR_UUID,\n                BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,\n                BluetoothGattCharacteristic.PERMISSION_WRITE\n            )\n            val tx = BluetoothGattCharacteristic(\n                BleConstants.TX_CHAR_UUID,\n                BluetoothGattCharacteristic.PROPERTY_NOTIFY,\n                0\n            )\n            val cccd = BluetoothGattDescriptor(\n                BleConstants.CCCD_UUID,\n                BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE\n            )\n            tx.addDescriptor(cccd)\n            service.addCharacteristic(rx)\n            service.addCharacteristic(tx)\n            txChar = tx\n            gattServer = server\n            server.addService(service)\n        } catch (e: Exception) {\n            _lastError.value = "GATT Server: ${e.message}"\n        }\n    }\n\n    private fun startAdvertising() {\n        if (!PermissionHelper.hasAdvertise(appContext)) return\n        val bt = adapter ?: return\n        val adv = bt.bluetoothLeAdvertiser ?: run {\n            _lastError.value = "РЈСЃС‚СЂРѕР№СЃС‚РІРѕ РЅРµ РїРѕРґРґРµСЂР¶РёРІР°РµС‚ BLE-СЂР°Р·РґР°С‡Сѓ"\n            return\n        }\n        advertiser = adv\n        val p = store.profile.value\n        val settings = AdvertiseSettings.Builder()\n            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)\n            .setConnectable(true)\n            .setTimeout(0)\n            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)\n            .build()\n        val primary = AdvertiseData.Builder()\n            .setIncludeDeviceName(false)\n            .addServiceUuid(ParcelUuid(BleConstants.SERVICE_UUID))\n            .build()\n        val scanResp = AdvertiseData.Builder()\n            .setIncludeDeviceName(false)\n            .addServiceData(\n                ParcelUuid(BleConstants.SERVICE_DATA_UUID),\n                DeviceNameResolver.encodeAdvPayload(p.colorIndex, p.nickname)\n            )\n            .build()\n        try {\n            adv.startAdvertising(settings, primary, scanResp, advertiseCallback)\n        } catch (e: Exception) {\n            _lastError.value = "Advertising: ${e.message}"\n        }\n    }\n\n    private fun stopAdvertising() {\n        try {\n            advertiser?.stopAdvertising(advertiseCallback)\n        } catch (_: Exception) {}\n        _isAdvertising.value = false\n    }\n\n    private fun startScan() {\n        if (_isScanning.value || !PermissionHelper.hasScan(appContext)) return\n        val sc = adapter?.bluetoothLeScanner ?: return\n        scanner = sc\n        val settings = ScanSettings.Builder()\n            .setScanMode(ScanSettings.SCAN_MODE_BALANCED)\n            .build()\n        try {\n            sc.startScan(null, settings, scanCallback)\n            _isScanning.value = true\n        } catch (e: Exception) {\n            _isScanning.value = false\n            _lastError.value = "РЎРєР°РЅРёСЂРѕРІР°РЅРёРµ: ${e.message}"\n        }\n    }\n\n    private fun stopScan() {\n        try {\n            scanner?.stopScan(scanCallback)\n        } catch (_: Exception) {}\n        _isScanning.value = false\n    }\n\n    fun connectToAddress(address: String) {\n        if (!PermissionHelper.hasConnect(appContext)) return\n        val existing = linksByAddr[address]\n        if (existing != null && existing.ready) return\n        val dev = try { adapter?.getRemoteDevice(address) } catch (_: Exception) { null } ?: return\n        _connectingAddresses.value = _connectingAddresses.value + address\n        try {\n            val link = BleLink(address = address, device = dev, isServer = false)\n            linksByAddr[address] = link\n            val gatt = dev.connectGatt(appContext, false, clientCallback, BluetoothDevice.TRANSPORT_LE)\n            link.gatt = gatt\n        } catch (e: Exception) {\n            linksByAddr.remove(address)\n            _connectingAddresses.value = _connectingAddresses.value - address\n            _lastError.value = "РћС€РёР±РєР° РїРѕРґРєР»СЋС‡РµРЅРёСЏ: ${e.message}"\n        }\n    }\n\n    fun connectToPeerId(peerId: String): Boolean {\n        val addr = peerToAddr[peerId]\n        if (addr != null && linksByAddr[addr]?.ready == true) return true\n        val nearby = scanMap.values.firstOrNull { it.peerId == peerId }\n        if (nearby != null) {\n            connectToAddress(nearby.address)\n            return true\n        }\n        return false\n    }\n\n    fun sendTyping(peerId: String, typing: Boolean) {\n        val link = getReadyLink(peerId) ?: return\n        val key = link.sharedKey ?: return\n        scope.launch {\n            val payload = JSONObject().put("typing", typing).toString().toByteArray(Charsets.UTF_8)\n            sendFrame(link, FrameType.ENC_TYPING, crypto.encrypt(key, payload))\n        }\n    }\n\n    fun sendReadAck(peerId: String, msgId: String) {\n        val link = getReadyLink(peerId) ?: return\n        val key = link.sharedKey ?: return\n        scope.launch {\n            val payload = JSONObject().put("msgId", msgId).put("status", "READ")\n                .toString().toByteArray(Charsets.UTF_8)\n            sendFrame(link, FrameType.ENC_ACK, crypto.encrypt(key, payload))\n        }\n    }\n\n    fun sendTextMessage(peerId: String, text: String, existingMsgId: String? = null) {\n        val clean = text.trim()\n        if (clean.isEmpty()) return\n        val msgId = existingMsgId ?: UUID.randomUUID().toString()\n        val ts = System.currentTimeMillis()\n        if (existingMsgId == null) {\n            store.insertMessage(\n                ChatMessage(msgId, peerId, true, MessageType.TEXT, clean, timestamp = ts, status = MessageStatus.SENDING)\n            )\n        } else {\n            store.updateMessageStatus(msgId, MessageStatus.SENDING)\n        }\n        scope.launch {\n            val link = awaitLink(peerId)\n            val key = link?.sharedKey\n            if (link == null || key == null) {\n                store.updateMessageStatus(msgId, MessageStatus.FAILED)\n                return@launch\n            }\n            val json = JSONObject()\n                .put("msgId", msgId)\n                .put("text", clean)\n                .put("ts", ts)\n                .toString().toByteArray(Charsets.UTF_8)\n            val ok = sendFrame(link, FrameType.ENC_TEXT, crypto.encrypt(key, json))\n            store.updateMessageStatus(msgId, if (ok) MessageStatus.SENT else MessageStatus.FAILED)\n        }\n    }\n\n    fun sendMediaMessage(peerId: String, media: PreparedMedia) {\n        val msgId = UUID.randomUUID().toString()\n        val ts = System.currentTimeMillis()\n        val type = if (media.isImage) MessageType.IMAGE else MessageType.FILE\n        store.insertMessage(\n            ChatMessage(\n                id = msgId,\n                peerId = peerId,\n                isOutgoing = true,\n                type = type,\n                text = "",\n                filePath = media.file.absolutePath,\n                fileName = media.fileName,\n                mimeType = media.mimeType,\n                fileSize = media.size,\n                timestamp = ts,\n                status = MessageStatus.SENDING\n            )\n        )\n        scope.launch {\n            val link = awaitLink(peerId)\n            val key = link?.sharedKey\n            if (link == null || key == null) {\n                store.updateMessageStatus(msgId, MessageStatus.FAILED)\n                return@launch\n            }\n            updateProgress(msgId, 0.01f)\n            val meta = JSONObject()\n                .put("msgId", msgId)\n                .put("fileId", media.fileId)\n                .put("fileName", media.fileName)\n                .put("mime", media.mimeType)\n                .put("size", media.size)\n                .put("isImage", media.isImage)\n                .put("ts", ts)\n                .toString().toByteArray(Charsets.UTF_8)\n            if (!sendFrame(link, FrameType.ENC_FILE_META, crypto.encrypt(key, meta))) {\n                updateProgress(msgId, null)\n                store.updateMessageStatus(msgId, MessageStatus.FAILED)\n                return@launch\n            }\n\n            val idBytes = media.fileId.toByteArray(Charsets.UTF_8)\n            val buf = ByteArray(BleConstants.FILE_CHUNK_SIZE)\n            var sent = 0L\n            var failed = false\n            FileInputStream(media.file).use { fis ->\n                while (true) {\n                    val n = fis.read(buf)\n                    if (n <= 0) break\n                    val bb = ByteBuffer.allocate(1 + idBytes.size + 4 + n)\n                    bb.put(idBytes.size.toByte())\n                    bb.put(idBytes)\n                    bb.putInt(sent.toInt())\n                    bb.put(buf, 0, n)\n                    if (!sendFrame(link, FrameType.ENC_FILE_CHUNK, crypto.encrypt(key, bb.array()))) {\n                        failed = true\n                        break\n                    }\n                    sent += n\n                    updateProgress(msgId, (sent.toFloat() / media.size.coerceAtLeast(1L)).coerceIn(0f, 0.99f))\n                }\n            }\n\n            if (failed) {\n                updateProgress(msgId, null)\n                store.updateMessageStatus(msgId, MessageStatus.FAILED)\n                return@launch\n            }\n\n            val done = JSONObject()\n                .put("fileId", media.fileId)\n                .put("msgId", msgId)\n                .toString().toByteArray(Charsets.UTF_8)\n            val ok = sendFrame(link, FrameType.ENC_FILE_DONE, crypto.encrypt(key, done))\n            updateProgress(msgId, null)\n            store.updateMessageStatus(msgId, if (ok) MessageStatus.SENT else MessageStatus.FAILED)\n        }\n    }\n\n    private suspend fun awaitLink(peerId: String): BleLink? {\n        getReadyLink(peerId)?.let { return it }\n        if (!connectToPeerId(peerId)) return null\n        repeat(24) {\n            delay(250L)\n            getReadyLink(peerId)?.let { return it }\n        }\n        return null\n    }\n\n    private fun getReadyLink(peerId: String): BleLink? {\n        val addr = peerToAddr[peerId] ?: return null\n        val link = linksByAddr[addr] ?: return null\n        return if (link.ready && link.sharedKey != null) link else null\n    }\n\n    private fun sendHello(link: BleLink) {\n        scope.launch {\n            val p = store.profile.value\n            val json = JSONObject()\n                .put("peerId", p.peerId)\n                .put("nickname", p.nickname)\n                .put("color", p.colorIndex)\n                .put("emoji", p.emoji)\n                .put("pubKey", crypto.publicKeyB64)\n                .put("ver", BleConstants.PROTO_VERSION)\n                .toString().toByteArray(Charsets.UTF_8)\n            sendFrame(link, FrameType.HELLO, json)\n        }\n    }\n\n    private suspend fun sendFrame(link: BleLink, type: Byte, payload: ByteArray): Boolean {\n        val maxPacket = (link.mtu - 3).coerceIn(20, 509)\n        val chunks = BleProtocol.splitIntoChunks(link.nextSeq(), type, payload, maxPacket)\n        return link.writeMutex.withLock {\n            for (chunk in chunks) {\n                val ok = if (link.isServer) notifyChunk(link, chunk) else writeChunk(link, chunk)\n                if (!ok) return@withLock false\n            }\n            true\n        }\n    }\n\n    private suspend fun writeChunk(link: BleLink, bytes: ByteArray): Boolean {\n        val gatt = link.gatt ?: return false\n        val rx = link.rxChar ?: return false\n        val deferred = CompletableDeferred<Int>()\n        link.pendingWrite = deferred\n        val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {\n            gatt.writeCharacteristic(rx, bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothStatusCodes.SUCCESS\n        } else {\n            @Suppress("DEPRECATION")\n            rx.value = bytes\n            rx.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT\n            @Suppress("DEPRECATION")\n            gatt.writeCharacteristic(rx)\n        }\n        if (!started) {\n            link.pendingWrite = null\n            return false\n        }\n        val status = withTimeoutOrNull(4000L) { deferred.await() }\n        link.pendingWrite = null\n        return status == BluetoothGatt.GATT_SUCCESS\n    }\n\n    private suspend fun notifyChunk(link: BleLink, bytes: ByteArray): Boolean {\n        val server = gattServer ?: return false\n        val tx = txChar ?: return false\n        val deferred = CompletableDeferred<Int>()\n        link.pendingNotify = deferred\n        val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {\n            server.notifyCharacteristicChanged(link.device, tx, false, bytes) == BluetoothStatusCodes.SUCCESS\n        } else {\n            @Suppress("DEPRECATION")\n            tx.value = bytes\n            @Suppress("DEPRECATION")\n            server.notifyCharacteristicChanged(link.device, tx, false)\n        }\n        if (!started) {\n            link.pendingNotify = null\n            return false\n        }\n        val status = withTimeoutOrNull(4000L) { deferred.await() }\n        link.pendingNotify = null\n        return status == BluetoothGatt.GATT_SUCCESS\n    }\n\n    private fun handleIncomingPacket(link: BleLink, value: ByteArray) {\n        val frame = link.reassembler.onChunk(value) ?: return\n        scope.launch {\n            try {\n                when (frame.type) {\n                    FrameType.HELLO -> handleHello(link, frame.payload)\n                    FrameType.ENC_TEXT -> handleEncText(link, frame.payload)\n                    FrameType.ENC_ACK -> handleEncAck(link, frame.payload)\n                    FrameType.ENC_PROFILE -> handleEncProfile(link, frame.payload)\n                    FrameType.ENC_TYPING -> handleEncTyping(link, frame.payload)\n                    FrameType.ENC_FILE_META -> handleEncFileMeta(link, frame.payload)\n                    FrameType.ENC_FILE_CHUNK -> handleEncFileChunk(link, frame.payload)\n                    FrameType.ENC_FILE_DONE -> handleEncFileDone(link, frame.payload)\n                    FrameType.PING -> Unit\n                }\n            } catch (_: Exception) {}\n        }\n    }\n\n    private fun handleHello(link: BleLink, payload: ByteArray) {\n        val j = JSONObject(String(payload, Charsets.UTF_8))\n        val remotePeerId = j.getString("peerId")\n        val myPeerId = store.profile.value.peerId\n        if (remotePeerId == myPeerId) {\n            closeLink(link)\n            return\n        }\n\n        val prevAddr = peerToAddr[remotePeerId]\n        if (prevAddr != null && prevAddr != link.address) {\n            val prevLink = linksByAddr[prevAddr]\n            if (prevLink != null && prevLink.ready) {\n                if (myPeerId > remotePeerId && !link.isServer) {\n                    closeLink(link)\n                    return\n                } else {\n                    closeLink(prevLink)\n                }\n            }\n        }\n\n        val pubKey = j.getString("pubKey")\n        val nick = j.optString("nickname", "AirChat User").trim().ifEmpty { "AirChat User" }\n        val color = j.optInt("color", 0)\n        val emoji = j.optString("emoji", "вљЎ")\n        val sharedKey = crypto.deriveSharedKey(pubKey)\n        val code = crypto.safetyCode(pubKey)\n\n        link.peerId = remotePeerId\n        link.sharedKey = sharedKey\n        peerToAddr[remotePeerId] = link.address\n\n        store.upsertPeer(Peer(remotePeerId, nick, color, emoji, pubKey, code, System.currentTimeMillis()))\n\n        val cur = scanMap[link.address]\n        scanMap[link.address] = NearbyDevice(\n            address = link.address,\n            displayName = nick,\n            peerId = remotePeerId,\n            colorIndex = color,\n            emoji = emoji,\n            rssi = cur?.rssi ?: -50,\n            isAirChatPeer = true,\n            isBonded = cur?.isBonded ?: false,\n            isConnected = true,\n            deviceHint = "РџРѕРґРєР»СЋС‡С‘РЅ вЂў E2E рџ”’",\n            lastSeen = System.currentTimeMillis()\n        )\n        emitConnected()\n        emitNearby()\n    }\n\n    private fun handleEncText(link: BleLink, payload: ByteArray) {\n        val key = link.sharedKey ?: return\n        val pid = link.peerId ?: return\n        val plain = crypto.decrypt(key, payload) ?: return\n        val j = JSONObject(String(plain, Charsets.UTF_8))\n        val msgId = j.getString("msgId")\n        val text = j.getString("text")\n        val ts = j.optLong("ts", System.currentTimeMillis())\n\n        val msg = ChatMessage(msgId, pid, false, MessageType.TEXT, text, timestamp = ts, status = MessageStatus.DELIVERED)\n        store.insertMessage(msg, markUnread = true)\n        val senderName = store.getPeer(pid)?.nickname ?: "AirChat"\n        onIncomingMessage?.invoke(msg, senderName)\n\n        val ack = JSONObject().put("msgId", msgId).put("status", "DELIVERED")\n            .toString().toByteArray(Charsets.UTF_8)\n        scope.launch { sendFrame(link, FrameType.ENC_ACK, crypto.encrypt(key, ack)) }\n    }\n\n    private fun handleEncAck(link: BleLink, payload: ByteArray) {\n        val key = link.sharedKey ?: return\n        val plain = crypto.decrypt(key, payload) ?: return\n        val j = JSONObject(String(plain, Charsets.UTF_8))\n        val msgId = j.getString("msgId")\n        val status = runCatching { MessageStatus.valueOf(j.getString("status")) }.getOrDefault(MessageStatus.DELIVERED)\n        if (status == MessageStatus.DELIVERED) store.updateMessageStatus(msgId, MessageStatus.DELIVERED)\n    }\n\n    private fun handleEncProfile(link: BleLink, payload: ByteArray) {\n        val key = link.sharedKey ?: return\n        val pid = link.peerId ?: return\n        val existing = store.getPeer(pid) ?: return\n        val plain = crypto.decrypt(key, payload) ?: return\n        val j = JSONObject(String(plain, Charsets.UTF_8))\n        val nick = j.optString("nickname", existing.nickname).trim().ifEmpty { existing.nickname }\n        val color = j.optInt("color", existing.colorIndex)\n        val emoji = j.optString("emoji", existing.emoji)\n        store.upsertPeer(existing.copy(nickname = nick, colorIndex = color, emoji = emoji, lastSeen = System.currentTimeMillis()))\n        scanMap[link.address]?.let {\n            scanMap[link.address] = it.copy(displayName = nick, colorIndex = color, emoji = emoji, lastSeen = System.currentTimeMillis())\n            emitNearby()\n        }\n    }\n\n    private fun handleEncTyping(link: BleLink, payload: ByteArray) {\n        val key = link.sharedKey ?: return\n        val pid = link.peerId ?: return\n        val plain = crypto.decrypt(key, payload) ?: return\n        val typing = JSONObject(String(plain, Charsets.UTF_8)).optBoolean("typing", false)\n        typingJobs.remove(pid)?.cancel()\n        if (typing) {\n            _typingPeerIds.value = _typingPeerIds.value + pid\n            typingJobs[pid] = scope.launch {\n                delay(4000L)\n                _typingPeerIds.value = _typingPeerIds.value - pid\n            }\n        } else {\n            _typingPeerIds.value = _typingPeerIds.value - pid\n        }\n    }\n\n    private fun handleEncFileMeta(link: BleLink, payload: ByteArray) {\n        val key = link.sharedKey ?: return\n        val pid = link.peerId ?: return\n        val plain = crypto.decrypt(key, payload) ?: return\n        val j = JSONObject(String(plain, Charsets.UTF_8))\n        val size = j.getLong("size")\n        if (size <= 0 || size > BleConstants.MAX_FILE_BYTES) return\n        val fileId = j.getString("fileId")\n        val msgId = j.getString("msgId")\n        val fileName = store.sanitizeFileName(j.getString("fileName"))\n        val mime = j.optString("mime", "application/octet-stream")\n        val isImage = j.optBoolean("isImage", false)\n        val ts = j.optLong("ts", System.currentTimeMillis())\n        val outFile = store.createIncomingFile(fileId, fileName)\n        if (outFile.exists()) outFile.delete()\n        incomingFiles[fileId] = IncomingFileState(msgId, pid, outFile, fileName, mime, size, isImage, ts)\n        updateProgress(msgId, 0.01f)\n        store.insertMessage(\n            ChatMessage(\n                id = msgId,\n                peerId = pid,\n                isOutgoing = false,\n                type = if (isImage) MessageType.IMAGE else MessageType.FILE,\n                text = "",\n                filePath = outFile.absolutePath,\n                fileName = fileName,\n                mimeType = mime,\n                fileSize = size,\n                timestamp = ts,\n                status = MessageStatus.SENDING\n            ),\n            markUnread = false\n        )\n    }\n\n    private fun handleEncFileChunk(link: BleLink, payload: ByteArray) {\n        val key = link.sharedKey ?: return\n        val plain = crypto.decrypt(key, payload) ?: return\n        val bb = ByteBuffer.wrap(plain)\n        if (bb.remaining() < 6) return\n        val idLen = bb.get().toInt() and 0xFF\n        if (bb.remaining() < idLen + 4) return\n        val idBytes = ByteArray(idLen)\n        bb.get(idBytes)\n        val fileId = String(idBytes, Charsets.UTF_8)\n        val offset = bb.int.toLong()\n        val state = incomingFiles[fileId] ?: return\n        val data = ByteArray(bb.remaining())\n        bb.get(data)\n        if (offset < 0L || offset + data.size > state.expectedSize + 1024L) return\n\n        RandomAccessFile(state.file, "rw").use { raf ->\n            raf.seek(offset)\n            raf.write(data)\n        }\n        state.receivedBytes = maxOf(state.receivedBytes, offset + data.size)\n        updateProgress(state.msgId, (state.receivedBytes.toFloat() / state.expectedSize).coerceIn(0f, 0.99f))\n    }\n\n    private fun handleEncFileDone(link: BleLink, payload: ByteArray) {\n        val key = link.sharedKey ?: return\n        val pid = link.peerId ?: return\n        val plain = crypto.decrypt(key, payload) ?: return\n        val j = JSONObject(String(plain, Charsets.UTF_8))\n        val fileId = j.getString("fileId")\n        val state = incomingFiles.remove(fileId) ?: return\n        updateProgress(state.msgId, null)\n        val msg = ChatMessage(\n            id = state.msgId,\n            peerId = pid,\n            isOutgoing = false,\n            type = if (state.isImage) MessageType.IMAGE else MessageType.FILE,\n            text = "",\n            filePath = state.file.absolutePath,\n            fileName = state.fileName,\n            mimeType = state.mimeType,\n            fileSize = state.file.length(),\n            timestamp = state.timestamp,\n            status = MessageStatus.DELIVERED\n        )\n        store.insertMessage(msg, markUnread = true)\n        val senderName = store.getPeer(pid)?.nickname ?: "AirChat"\n        onIncomingMessage?.invoke(msg, senderName)\n\n        val ack = JSONObject().put("msgId", state.msgId).put("status", "DELIVERED")\n            .toString().toByteArray(Charsets.UTF_8)\n        scope.launch { sendFrame(link, FrameType.ENC_ACK, crypto.encrypt(key, ack)) }\n    }\n\n    private fun updateProgress(msgId: String, value: Float?) {\n        val next = _transferProgress.value.toMutableMap()\n        if (value == null) next.remove(msgId) else next[msgId] = value\n        _transferProgress.value = next\n    }\n\n    private fun closeLink(link: BleLink) {\n        linksByAddr.remove(link.address, link)\n        link.peerId?.let { pid ->\n            if (peerToAddr[pid] == link.address) peerToAddr.remove(pid)\n            _typingPeerIds.value = _typingPeerIds.value - pid\n        }\n        link.pendingWrite?.cancel()\n        link.pendingDesc?.cancel()\n        link.pendingNotify?.cancel()\n        link.reassembler.clear()\n        try {\n            link.gatt?.close()\n        } catch (_: Exception) {}\n        _connectingAddresses.value = _connectingAddresses.value - link.address\n        scanMap[link.address]?.let {\n            scanMap[link.address] = it.copy(\n                isConnected = false,\n                deviceHint = if (it.isAirChatPeer) "AirChat BT вЂў РІ СЃРµС‚Рё" else it.deviceHint\n            )\n        }\n        emitConnected()\n        emitNearby()\n    }\n\n    private fun emitConnected() {\n        val connected = linksByAddr.values.filter { it.ready && it.peerId != null }.mapNotNull { it.peerId }.toSet()\n        _connectedPeerIds.value = connected\n    }\n\n    private fun emitNearby() {\n        _nearbyDevices.value = scanMap.values.sortedWith(\n            compareByDescending<NearbyDevice> { it.isConnected }\n                .thenByDescending { it.isAirChatPeer }\n                .thenByDescending { it.rssi }\n        )\n    }\n\n    private val advertiseCallback = object : AdvertiseCallback() {\n        override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {\n            _isAdvertising.value = true\n        }\n\n        override fun onStartFailure(errorCode: Int) {\n            _isAdvertising.value = false\n            _lastError.value = "BLE-СЂР°Р·РґР°С‡Р° РЅРµ Р·Р°РїСѓСЃС‚РёР»Р°СЃСЊ (РєРѕРґ $errorCode)"\n        }\n    }\n\n    private val scanCallback = object : ScanCallback() {\n        override fun onScanResult(callbackType: Int, result: ScanResult?) {\n            result ?: return\n            val dev = result.device ?: return\n            val resolved = DeviceNameResolver.resolve(dev, result.scanRecord, PermissionHelper.hasConnect(appContext))\n            val existing = scanMap[dev.address]\n            val keepAirChat = resolved.isAirChat || (existing?.isAirChatPeer == true)\n            val displayName = when {\n                resolved.isAirChat -> resolved.displayName\n                existing?.isAirChatPeer == true -> existing.displayName\n                else -> resolved.displayName\n            }\n            val color = when {\n                resolved.isAirChat -> resolved.colorIndex\n                existing?.isAirChatPeer == true -> existing.colorIndex\n                else -> resolved.colorIndex\n            }\n            val connected = linksByAddr[dev.address]?.ready == true\n            val hint = when {\n                connected -> "РџРѕРґРєР»СЋС‡С‘РЅ вЂў E2E рџ”’"\n                keepAirChat -> "AirChat BT вЂў РІ СЃРµС‚Рё"\n                else -> resolved.hint\n            }\n            val newItem = NearbyDevice(\n                address = dev.address,\n                displayName = displayName,\n                peerId = existing?.peerId,\n                colorIndex = color,\n                emoji = existing?.emoji ?: if (keepAirChat) "вљЎ" else "рџ“Ў",\n                rssi = result.rssi,\n                isAirChatPeer = keepAirChat,\n                isBonded = existing?.isBonded ?: (try { dev.bondState == BluetoothDevice.BOND_BONDED } catch (_: SecurityException) { false }),\n                isConnected = connected,\n                deviceHint = hint,\n                lastSeen = System.currentTimeMillis()\n            )\n            scanMap[dev.address] = newItem\n            emitNearby()\n        }\n\n        override fun onScanFailed(errorCode: Int) {\n            _isScanning.value = false\n            _lastError.value = "РћС€РёР±РєР° СЃРєР°РЅРёСЂРѕРІР°РЅРёСЏ BLE (РєРѕРґ $errorCode)"\n        }\n    }\n\n    private val serverCallback = object : BluetoothGattServerCallback() {\n        override fun onServiceAdded(status: Int, service: BluetoothGattService?) {\n            if (status == BluetoothGatt.GATT_SUCCESS) {\n                startAdvertising()\n            } else {\n                _lastError.value = "РќРµ СѓРґР°Р»РѕСЃСЊ Р·Р°СЂРµРіРёСЃС‚СЂРёСЂРѕРІР°С‚СЊ GATT-СЃРµСЂРІРёСЃ ($status)"\n            }\n        }\n\n        override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {\n            if (newState == BluetoothProfile.STATE_CONNECTED) {\n                val existing = linksByAddr[device.address]\n                if (existing == null) {\n                    linksByAddr[device.address] = BleLink(device.address, device, isServer = true)\n                }\n            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {\n                linksByAddr[device.address]?.let { if (it.isServer) closeLink(it) }\n            }\n        }\n\n        override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {\n            linksByAddr[device.address]?.mtu = mtu\n        }\n\n        override fun onDescriptorReadRequest(\n            device: BluetoothDevice, requestId: Int, offset: Int, descriptor: BluetoothGattDescriptor\n        ) {\n            gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)\n        }\n\n        override fun onDescriptorWriteRequest(\n            device: BluetoothDevice,\n            requestId: Int,\n            descriptor: BluetoothGattDescriptor,\n            preparedWrite: Boolean,\n            responseNeeded: Boolean,\n            offset: Int,\n            value: ByteArray?\n        ) {\n            if (responseNeeded) gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)\n            val link = linksByAddr[device.address] ?: return\n            if (descriptor.uuid == BleConstants.CCCD_UUID && value != null) {\n                if (value.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)) {\n                    link.ready = true\n                    sendHello(link)\n                }\n            }\n        }\n\n        override fun onCharacteristicWriteRequest(\n            device: BluetoothDevice,\n            requestId: Int,\n            characteristic: BluetoothGattCharacteristic,\n            preparedWrite: Boolean,\n            responseNeeded: Boolean,\n            offset: Int,\n            value: ByteArray?\n        ) {\n            if (responseNeeded) gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)\n            if (characteristic.uuid == BleConstants.RX_CHAR_UUID && value != null) {\n                val link = linksByAddr[device.address] ?: BleLink(device.address, device, isServer = true).also {\n                    linksByAddr[device.address] = it\n                }\n                handleIncomingPacket(link, value)\n            }\n        }\n\n        override fun onNotificationSent(device: BluetoothDevice, status: Int) {\n            linksByAddr[device.address]?.pendingNotify?.complete(status)\n        }\n    }\n\n    private val clientCallback = object : BluetoothGattCallback() {\n        override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {\n            val addr = gatt.device.address\n            val link = linksByAddr[addr] ?: return\n            if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {\n                retryCounts.remove(addr)\n                _connectingAddresses.value = _connectingAddresses.value - addr\n                gatt.requestMtu(512)\n                scope.launch {\n                    delay(1500L)\n                    if (link.servicesTriggered.compareAndSet(false, true)) {\n                        try { gatt.discoverServices() } catch (_: Exception) {}\n                    }\n                }\n            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {\n                closeLink(link)\n                if (status == 133 && (retryCounts[addr] ?: 0) < 1) {\n                    retryCounts[addr] = (retryCounts[addr] ?: 0) + 1\n                    scope.launch {\n                        delay(600L)\n                        connectToAddress(addr)\n                    }\n                }\n            }\n        }\n\n        override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {\n            val link = linksByAddr[gatt.device.address] ?: return\n            if (status == BluetoothGatt.GATT_SUCCESS) link.mtu = mtu\n            if (link.servicesTriggered.compareAndSet(false, true)) {\n                try { gatt.discoverServices() } catch (_: Exception) {}\n            }\n        }\n\n        override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {\n            val link = linksByAddr[gatt.device.address] ?: return\n            if (status != BluetoothGatt.GATT_SUCCESS) {\n                closeLink(link)\n                return\n            }\n            val service = gatt.getService(BleConstants.SERVICE_UUID) ?: run {\n                _lastError.value = "РќР° СЌС‚РѕРј СѓСЃС‚СЂРѕР№СЃС‚РІРµ РЅРµ Р·Р°РїСѓС‰РµРЅ AirChat BT"\n                closeLink(link)\n                return\n            }\n            val rx = service.getCharacteristic(BleConstants.RX_CHAR_UUID)\n            val tx = service.getCharacteristic(BleConstants.TX_CHAR_UUID)\n            if (rx == null || tx == null) {\n                closeLink(link)\n                return\n            }\n            link.rxChar = rx\n            gatt.setCharacteristicNotification(tx, true)\n            val cccd = tx.getDescriptor(BleConstants.CCCD_UUID) ?: run {\n                link.ready = true\n                sendHello(link)\n                return\n            }\n            scope.launch {\n                val deferred = CompletableDeferred<Int>()\n                link.pendingDesc = deferred\n                val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {\n                    gatt.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == BluetoothStatusCodes.SUCCESS\n                } else {\n                    @Suppress("DEPRECATION")\n                    cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE\n                    @Suppress("DEPRECATION")\n                    gatt.writeDescriptor(cccd)\n                }\n                if (started) withTimeoutOrNull(4000L) { deferred.await() }\n                link.pendingDesc = null\n                link.ready = true\n                sendHello(link)\n            }\n        }\n\n        override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {\n            linksByAddr[gatt.device.address]?.pendingDesc?.complete(status)\n        }\n\n        override fun onCharacteristicWrite(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {\n            linksByAddr[gatt.device.address]?.pendingWrite?.complete(status)\n        }\n\n        override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray) {\n            if (characteristic.uuid == BleConstants.TX_CHAR_UUID) {\n                linksByAddr[gatt.device.address]?.let { handleIncomingPacket(it, value) }\n            }\n        }\n\n        @Deprecated("Deprecated in Java")\n        @Suppress("DEPRECATION")\n        override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {\n            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU && characteristic.uuid == BleConstants.TX_CHAR_UUID) {\n                val data = characteristic.value ?: return\n                linksByAddr[gatt.device.address]?.let { handleIncomingPacket(it, data) }\n            }\n        }\n    }\n\n    companion object {\n        @Volatile private var INSTANCE: BleManager? = null\n        fun getInstance(context: Context): BleManager =\n            INSTANCE ?: synchronized(this) {\n                INSTANCE ?: BleManager(context).also { INSTANCE = it }\n            }\n    }\n}
+package com.airchat.bt.ble
+
+import android.annotation.SuppressLint
+import android.bluetooth.*
+import android.bluetooth.le.*
+import android.content.Context
+import android.os.Build
+import android.os.ParcelUuid
+import com.airchat.bt.crypto.CryptoManager
+import com.airchat.bt.data.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.json.JSONObject
+import java.io.File
+import java.io.FileInputStream
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+@SuppressLint("MissingPermission")
+class BleManager private constructor(context: Context) {
+    private val appContext = context.applicationContext
+    private val store = LocalStore.getInstance(appContext)
+    private val crypto = CryptoManager(appContext)
+    private val btManager = appContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+    private val adapter: BluetoothAdapter? get() = btManager?.adapter
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private var gattServer: BluetoothGattServer? = null
+    private var txChar: BluetoothGattCharacteristic? = null
+    private var scanner: BluetoothLeScanner? = null
+    private var advertiser: BluetoothLeAdvertiser? = null
+    private var pruneJob: Job? = null
+    private var ttlJob: Job? = null
+
+    private val scanMap = ConcurrentHashMap<String, NearbyDevice>()
+    private val linksByAddr = ConcurrentHashMap<String, BleLink>()
+    private val peerToAddr = ConcurrentHashMap<String, String>()
+    private val incomingFiles = ConcurrentHashMap<String, IncomingFileState>()
+    private val retryCounts = ConcurrentHashMap<String, Int>()
+    private val typingJobs = ConcurrentHashMap<String, Job>()
+    private val seenMeshIds = ConcurrentHashMap<String, Long>()
+
+    private val _nearbyDevices = MutableStateFlow<List<NearbyDevice>>(emptyList())
+    val nearbyDevices: StateFlow<List<NearbyDevice>> = _nearbyDevices.asStateFlow()
+
+    private val _connectedPeerIds = MutableStateFlow<Set<String>>(emptySet())
+    val connectedPeerIds: StateFlow<Set<String>> = _connectedPeerIds.asStateFlow()
+
+    private val _connectingAddresses = MutableStateFlow<Set<String>>(emptySet())
+    val connectingAddresses: StateFlow<Set<String>> = _connectingAddresses.asStateFlow()
+
+    private val _typingModes = MutableStateFlow<Map<String, TypingMode>>(emptyMap())
+    val typingModes: StateFlow<Map<String, TypingMode>> = _typingModes.asStateFlow()
+
+    private val _transferProgress = MutableStateFlow<Map<String, Float>>(emptyMap())
+    val transferProgress: StateFlow<Map<String, Float>> = _transferProgress.asStateFlow()
+
+    private val _bluetoothEnabled = MutableStateFlow(adapter?.isEnabled == true)
+    val bluetoothEnabled: StateFlow<Boolean> = _bluetoothEnabled.asStateFlow()
+
+    private val _isScanning = MutableStateFlow(false)
+    val isScanning: StateFlow<Boolean> = _isScanning.asStateFlow()
+
+    private val _lastError = MutableStateFlow<String?>(null)
+    val lastError: StateFlow<String?> = _lastError.asStateFlow()
+
+    var onIncomingMessage: ((ChatMessage, String) -> Unit)? = null
+    var onWaveReceived: ((String, String) -> Unit)? = null
+    var onMeshReceived: ((MeshMessage) -> Unit)? = null
+
+    private class IncomingFileState(
+        val msgId: String,
+        val peerId: String,
+        val file: File,
+        val fileName: String,
+        val mimeType: String,
+        val expectedSize: Long,
+        val isImage: Boolean,
+        val isVoice: Boolean,
+        val durationMs: Long,
+        val waveform: String,
+        val replyToId: String?,
+        val expiresAt: Long,
+        val timestamp: Long,
+        var receivedBytes: Long = 0L
+    )
+
+    private class BleLink(
+        val address: String,
+        val device: BluetoothDevice,
+        val isServer: Boolean,
+        var gatt: BluetoothGatt? = null
+    ) {
+        val reassembler = FrameReassembler()
+        val writeMutex = Mutex()
+        val seqCounter = AtomicInteger(1)
+        val servicesTriggered = AtomicBoolean(false)
+
+        @Volatile var mtu: Int = 23
+        @Volatile var ready: Boolean = false
+        @Volatile var peerId: String? = null
+        @Volatile var sharedKey: ByteArray? = null
+        @Volatile var rxChar: BluetoothGattCharacteristic? = null
+
+        @Volatile var pendingWrite: CompletableDeferred<Int>? = null
+        @Volatile var pendingDesc: CompletableDeferred<Int>? = null
+        @Volatile var pendingNotify: CompletableDeferred<Int>? = null
+
+        fun nextSeq(): Int = seqCounter.getAndIncrement() and 0xFFFF
+    }
+
+    fun clearError() { _lastError.value = null }
+
+    fun refreshBluetoothState() {
+        _bluetoothEnabled.value = adapter?.isEnabled == true
+    }
+
+    fun startAll() {
+        refreshBluetoothState()
+        val bt = adapter
+        if (bt == null || !bt.isEnabled) {
+            _lastError.value = "Bluetooth выключен"
+            return
+        }
+        if (!PermissionHelper.hasAllCore(appContext)) return
+        startServer()
+        startScan()
+        seedBondedDevices()
+        startLoops()
+    }
+
+    fun stopAll() {
+        pruneJob?.cancel(); pruneJob = null
+        ttlJob?.cancel(); ttlJob = null
+        stopScan()
+        stopAdvertising()
+        linksByAddr.values.toList().forEach { closeLink(it) }
+        linksByAddr.clear()
+        peerToAddr.clear()
+        _connectedPeerIds.value = emptySet()
+        _connectingAddresses.value = emptySet()
+        runCatching { gattServer?.close() }
+        gattServer = null
+        txChar = null
+    }
+
+    fun refreshAdvertisingForProfile() {
+        if (adapter?.isEnabled == true && PermissionHelper.hasAdvertise(appContext)) {
+            stopAdvertising()
+            startAdvertising()
+        }
+        val p = store.profile.value
+        val json = JSONObject()
+            .put("nickname", p.nickname)
+            .put("color", p.colorIndex)
+            .put("emoji", p.emoji)
+            .toString().toByteArray(Charsets.UTF_8)
+        linksByAddr.values.filter { it.ready && it.sharedKey != null }.forEach { link ->
+            scope.launch { sendFrame(link, FrameType.ENC_PROFILE, crypto.encrypt(link.sharedKey!!, json)) }
+        }
+    }
+
+    fun forceRefreshScan() {
+        seedBondedDevices()
+        if (!_isScanning.value && adapter?.isEnabled == true && PermissionHelper.hasScan(appContext)) startScan()
+        emitNearby()
+    }
+
+    private fun startLoops() {
+        pruneJob?.cancel()
+        pruneJob = scope.launch {
+            while (isActive) {
+                delay(5000L)
+                val now = System.currentTimeMillis()
+                var changed = false
+                scanMap.entries.removeAll { (_, d) ->
+                    val expired = !d.isConnected && !d.isBonded && now - d.lastSeen > 30_000L
+                    if (expired) changed = true
+                    expired
+                }
+                seenMeshIds.entries.removeAll { (_, ts) -> now - ts > 600_000L }
+                if (changed) emitNearby()
+            }
+        }
+        ttlJob?.cancel()
+        ttlJob = scope.launch {
+            while (isActive) {
+                delay(2000L)
+                store.purgeExpiredMessages()
+            }
+        }
+    }
+
+    private fun seedBondedDevices() {
+        if (!PermissionHelper.hasConnect(appContext)) return
+        val bt = adapter ?: return
+        try {
+            bt.bondedDevices?.forEach { dev ->
+                val resolved = DeviceNameResolver.resolve(dev, null, true)
+                val existing = scanMap[dev.address]
+                scanMap[dev.address] = NearbyDevice(
+                    address = dev.address,
+                    displayName = existing?.takeIf { it.isAirChatPeer }?.displayName ?: resolved.displayName,
+                    peerId = existing?.peerId,
+                    colorIndex = existing?.colorIndex ?: resolved.colorIndex,
+                    emoji = existing?.emoji ?: "🎧",
+                    rssi = existing?.rssi ?: -60,
+                    isAirChatPeer = existing?.isAirChatPeer ?: false,
+                    isBonded = true,
+                    isConnected = linksByAddr[dev.address]?.ready == true,
+                    deviceHint = existing?.takeIf { it.isAirChatPeer }?.deviceHint ?: "Сопряжено • ${resolved.hint}",
+                    lastSeen = System.currentTimeMillis()
+                )
+            }
+            emitNearby()
+        } catch (_: SecurityException) {}
+    }
+
+    private fun startServer() {
+        if (gattServer != null || !PermissionHelper.hasConnect(appContext)) return
+        try {
+            val server = btManager?.openGattServer(appContext, serverCallback) ?: return
+            val service = BluetoothGattService(BleConstants.SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)
+            val rx = BluetoothGattCharacteristic(
+                BleConstants.RX_CHAR_UUID,
+                BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
+                BluetoothGattCharacteristic.PERMISSION_WRITE
+            )
+            val tx = BluetoothGattCharacteristic(
+                BleConstants.TX_CHAR_UUID,
+                BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+                0
+            )
+            val cccd = BluetoothGattDescriptor(
+                BleConstants.CCCD_UUID,
+                BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE
+            )
+            tx.addDescriptor(cccd)
+            service.addCharacteristic(rx)
+            service.addCharacteristic(tx)
+            txChar = tx
+            gattServer = server
+            server.addService(service)
+        } catch (e: Exception) {
+            _lastError.value = "GATT Server: ${e.message}"
+        }
+    }
+
+    private fun startAdvertising() {
+        if (!PermissionHelper.hasAdvertise(appContext)) return
+        val adv = adapter?.bluetoothLeAdvertiser ?: return
+        advertiser = adv
+        val p = store.profile.value
+        val settings = AdvertiseSettings.Builder()
+            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+            .setConnectable(true)
+            .setTimeout(0)
+            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
+            .build()
+        val primary = AdvertiseData.Builder()
+            .setIncludeDeviceName(false)
+            .addServiceUuid(ParcelUuid(BleConstants.SERVICE_UUID))
+            .build()
+        val scanResp = AdvertiseData.Builder()
+            .setIncludeDeviceName(false)
+            .addServiceData(
+                ParcelUuid(BleConstants.SERVICE_DATA_UUID),
+                DeviceNameResolver.encodeAdvPayload(p.colorIndex, p.nickname)
+            )
+            .build()
+        runCatching { adv.startAdvertising(settings, primary, scanResp, advertiseCallback) }
+    }
+
+    private fun stopAdvertising() {
+        runCatching { advertiser?.stopAdvertising(advertiseCallback) }
+    }
+
+    private fun startScan() {
+        if (_isScanning.value || !PermissionHelper.hasScan(appContext)) return
+        val sc = adapter?.bluetoothLeScanner ?: return
+        scanner = sc
+        val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_BALANCED).build()
+        runCatching {
+            sc.startScan(null, settings, scanCallback)
+            _isScanning.value = true
+        }.onFailure {
+            _isScanning.value = false
+            _lastError.value = "Сканирование: ${it.message}"
+        }
+    }
+
+    private fun stopScan() {
+        runCatching { scanner?.stopScan(scanCallback) }
+        _isScanning.value = false
+    }
+
+    fun connectToAddress(address: String) {
+        if (!PermissionHelper.hasConnect(appContext)) return
+        val existing = linksByAddr[address]
+        if (existing != null && existing.ready) return
+        val dev = runCatching { adapter?.getRemoteDevice(address) }.getOrNull() ?: return
+        _connectingAddresses.value = _connectingAddresses.value + address
+        try {
+            val link = BleLink(address = address, device = dev, isServer = false)
+            linksByAddr[address] = link
+            link.gatt = dev.connectGatt(appContext, false, clientCallback, BluetoothDevice.TRANSPORT_LE)
+        } catch (e: Exception) {
+            linksByAddr.remove(address)
+            _connectingAddresses.value = _connectingAddresses.value - address
+            _lastError.value = "Ошибка подключения: ${e.message}"
+        }
+    }
+
+    fun connectToPeerId(peerId: String): Boolean {
+        val addr = peerToAddr[peerId]
+        if (addr != null && linksByAddr[addr]?.ready == true) return true
+        val nearby = scanMap.values.firstOrNull { it.peerId == peerId }
+        if (nearby != null) {
+            connectToAddress(nearby.address)
+            return true
+        }
+        return false
+    }
+
+    fun sendTypingMode(peerId: String, mode: TypingMode) {
+        val link = getReadyLink(peerId) ?: return
+        val key = link.sharedKey ?: return
+        scope.launch {
+            val payload = JSONObject().put("mode", mode.name).toString().toByteArray(Charsets.UTF_8)
+            sendFrame(link, FrameType.ENC_TYPING, crypto.encrypt(key, payload))
+        }
+    }
+
+    fun sendReadAck(peerId: String, msgId: String) {
+        val link = getReadyLink(peerId) ?: return
+        val key = link.sharedKey ?: return
+        scope.launch {
+            val payload = JSONObject().put("msgId", msgId).put("status", "READ")
+                .toString().toByteArray(Charsets.UTF_8)
+            sendFrame(link, FrameType.ENC_ACK, crypto.encrypt(key, payload))
+        }
+    }
+
+    fun sendWave(peerId: String) {
+        val msgId = UUID.randomUUID().toString()
+        val ts = System.currentTimeMillis()
+        store.insertMessage(ChatMessage(msgId, peerId, true, MessageType.WAVE, "👋", timestamp = ts, status = MessageStatus.SENDING))
+        scope.launch {
+            val link = awaitLink(peerId)
+            val key = link?.sharedKey
+            if (link == null || key == null) {
+                store.updateMessageStatus(msgId, MessageStatus.FAILED)
+                return@launch
+            }
+            val payload = JSONObject().put("msgId", msgId).put("ts", ts).toString().toByteArray(Charsets.UTF_8)
+            val ok = sendFrame(link, FrameType.ENC_WAVE, crypto.encrypt(key, payload))
+            store.updateMessageStatus(msgId, if (ok) MessageStatus.SENT else MessageStatus.FAILED)
+        }
+    }
+
+    fun sendReaction(peerId: String, msgId: String, emoji: String) {
+        val myId = store.profile.value.peerId
+        store.setReaction(msgId, myId, emoji)
+        val link = getReadyLink(peerId) ?: return
+        val key = link.sharedKey ?: return
+        val current = store.messages.value[peerId]?.firstOrNull { it.id == msgId }?.reactions?.get(myId) ?: ""
+        scope.launch {
+            val payload = JSONObject().put("msgId", msgId).put("emoji", current).toString().toByteArray(Charsets.UTF_8)
+            sendFrame(link, FrameType.ENC_REACTION, crypto.encrypt(key, payload))
+        }
+    }
+
+    fun sendEdit(peerId: String, msgId: String, newText: String) {
+        val clean = newText.trim()
+        if (clean.isEmpty()) return
+        store.editMessage(msgId, clean)
+        val link = getReadyLink(peerId) ?: return
+        val key = link.sharedKey ?: return
+        scope.launch {
+            val payload = JSONObject().put("msgId", msgId).put("newText", clean).toString().toByteArray(Charsets.UTF_8)
+            sendFrame(link, FrameType.ENC_EDIT, crypto.encrypt(key, payload))
+        }
+    }
+
+    fun sendDelete(peerId: String, msgId: String) {
+        store.deleteMessage(msgId)
+        val link = getReadyLink(peerId) ?: return
+        val key = link.sharedKey ?: return
+        scope.launch {
+            val payload = JSONObject().put("msgId", msgId).toString().toByteArray(Charsets.UTF_8)
+            sendFrame(link, FrameType.ENC_DELETE, crypto.encrypt(key, payload))
+        }
+    }
+
+    fun sendPin(peerId: String, msgId: String?) {
+        store.setPinned(peerId, msgId)
+        val link = getReadyLink(peerId) ?: return
+        val key = link.sharedKey ?: return
+        scope.launch {
+            val payload = JSONObject().put("msgId", msgId ?: "").toString().toByteArray(Charsets.UTF_8)
+            sendFrame(link, FrameType.ENC_PIN, crypto.encrypt(key, payload))
+        }
+    }
+
+    fun sendMeshBroadcast(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val p = store.profile.value
+        val msgId = UUID.randomUUID().toString()
+        val ts = System.currentTimeMillis()
+        seenMeshIds[msgId] = ts
+        store.insertMeshMessage(MeshMessage(msgId, p.peerId, p.nickname, p.colorIndex, p.emoji, clean, ts, hops = 0, isMine = true))
+
+        val payload = JSONObject()
+            .put("id", msgId)
+            .put("originId", p.peerId)
+            .put("nick", p.nickname)
+            .put("color", p.colorIndex)
+            .put("emoji", p.emoji)
+            .put("text", clean)
+            .put("ts", ts)
+            .put("ttl", BleConstants.MESH_MAX_HOPS)
+            .toString().toByteArray(Charsets.UTF_8)
+
+        linksByAddr.values.filter { it.ready }.forEach { link ->
+            scope.launch { sendFrame(link, FrameType.MESH_BROADCAST, payload) }
+        }
+    }
+
+    fun sendTextMessage(
+        peerId: String,
+        text: String,
+        replyToId: String? = null,
+        ttlSec: Int = 0,
+        existingMsgId: String? = null
+    ) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val msgId = existingMsgId ?: UUID.randomUUID().toString()
+        val ts = System.currentTimeMillis()
+        val expiresAt = if (ttlSec > 0) ts + ttlSec * 1000L else 0L
+        if (existingMsgId == null) {
+            store.insertMessage(
+                ChatMessage(
+                    id = msgId,
+                    peerId = peerId,
+                    isOutgoing = true,
+                    type = MessageType.TEXT,
+                    text = clean,
+                    timestamp = ts,
+                    status = MessageStatus.SENDING,
+                    replyToId = replyToId,
+                    expiresAt = expiresAt
+                )
+            )
+        } else {
+            store.updateMessageStatus(msgId, MessageStatus.SENDING)
+        }
+        scope.launch {
+            val link = awaitLink(peerId)
+            val key = link?.sharedKey
+            if (link == null || key == null) {
+                store.updateMessageStatus(msgId, MessageStatus.FAILED)
+                return@launch
+            }
+            val json = JSONObject()
+                .put("msgId", msgId)
+                .put("text", clean)
+                .put("ts", ts)
+                .put("replyToId", replyToId ?: "")
+                .put("ttlSec", ttlSec)
+                .toString().toByteArray(Charsets.UTF_8)
+            val ok = sendFrame(link, FrameType.ENC_TEXT, crypto.encrypt(key, json))
+            store.updateMessageStatus(msgId, if (ok) MessageStatus.SENT else MessageStatus.FAILED)
+        }
+    }
+
+    fun sendMediaMessage(peerId: String, media: PreparedMedia, replyToId: String? = null, ttlSec: Int = 0) {
+        val msgId = UUID.randomUUID().toString()
+        val ts = System.currentTimeMillis()
+        val expiresAt = if (ttlSec > 0) ts + ttlSec * 1000L else 0L
+        val type = when {
+            media.isVoice -> MessageType.VOICE
+            media.isImage -> MessageType.IMAGE
+            else -> MessageType.FILE
+        }
+        store.insertMessage(
+            ChatMessage(
+                id = msgId,
+                peerId = peerId,
+                isOutgoing = true,
+                type = type,
+                text = "",
+                filePath = media.file.absolutePath,
+                fileName = media.fileName,
+                mimeType = media.mimeType,
+                fileSize = media.size,
+                timestamp = ts,
+                status = MessageStatus.SENDING,
+                replyToId = replyToId,
+                durationMs = media.durationMs,
+                waveform = media.waveform,
+                expiresAt = expiresAt
+            )
+        )
+        scope.launch {
+            val link = awaitLink(peerId)
+            val key = link?.sharedKey
+            if (link == null || key == null) {
+                store.updateMessageStatus(msgId, MessageStatus.FAILED)
+                return@launch
+            }
+            updateProgress(msgId, 0.01f)
+            val meta = JSONObject()
+                .put("msgId", msgId)
+                .put("fileId", media.fileId)
+                .put("fileName", media.fileName)
+                .put("mime", media.mimeType)
+                .put("size", media.size)
+                .put("isImage", media.isImage)
+                .put("isVoice", media.isVoice)
+                .put("durationMs", media.durationMs)
+                .put("waveform", media.waveform)
+                .put("replyToId", replyToId ?: "")
+                .put("ttlSec", ttlSec)
+                .put("ts", ts)
+                .toString().toByteArray(Charsets.UTF_8)
+            if (!sendFrame(link, FrameType.ENC_FILE_META, crypto.encrypt(key, meta))) {
+                updateProgress(msgId, null)
+                store.updateMessageStatus(msgId, MessageStatus.FAILED)
+                return@launch
+            }
+
+            val idBytes = media.fileId.toByteArray(Charsets.UTF_8)
+            val buf = ByteArray(BleConstants.FILE_CHUNK_SIZE)
+            var sent = 0L
+            var failed = false
+            FileInputStream(media.file).use { fis ->
+                while (true) {
+                    val n = fis.read(buf)
+                    if (n <= 0) break
+                    val bb = ByteBuffer.allocate(1 + idBytes.size + 4 + n)
+                    bb.put(idBytes.size.toByte())
+                    bb.put(idBytes)
+                    bb.putInt(sent.toInt())
+                    bb.put(buf, 0, n)
+                    if (!sendFrame(link, FrameType.ENC_FILE_CHUNK, crypto.encrypt(key, bb.array()))) {
+                        failed = true
+                        break
+                    }
+                    sent += n
+                    updateProgress(msgId, (sent.toFloat() / media.size.coerceAtLeast(1L)).coerceIn(0f, 0.99f))
+                }
+            }
+
+            if (failed) {
+                updateProgress(msgId, null)
+                store.updateMessageStatus(msgId, MessageStatus.FAILED)
+                return@launch
+            }
+
+            val done = JSONObject().put("fileId", media.fileId).put("msgId", msgId).toString().toByteArray(Charsets.UTF_8)
+            val ok = sendFrame(link, FrameType.ENC_FILE_DONE, crypto.encrypt(key, done))
+            updateProgress(msgId, null)
+            store.updateMessageStatus(msgId, if (ok) MessageStatus.SENT else MessageStatus.FAILED)
+        }
+    }
+
+    private suspend fun awaitLink(peerId: String): BleLink? {
+        getReadyLink(peerId)?.let { return it }
+        if (!connectToPeerId(peerId)) return null
+        repeat(24) {
+            delay(250L)
+            getReadyLink(peerId)?.let { return it }
+        }
+        return null
+    }
+
+    private fun getReadyLink(peerId: String): BleLink? {
+        val addr = peerToAddr[peerId] ?: return null
+        val link = linksByAddr[addr] ?: return null
+        return if (link.ready && link.sharedKey != null) link else null
+    }
+
+    private fun sendHello(link: BleLink) {
+        scope.launch {
+            val p = store.profile.value
+            val json = JSONObject()
+                .put("peerId", p.peerId)
+                .put("nickname", p.nickname)
+                .put("color", p.colorIndex)
+                .put("emoji", p.emoji)
+                .put("pubKey", crypto.publicKeyB64)
+                .put("ver", BleConstants.PROTO_VERSION)
+                .toString().toByteArray(Charsets.UTF_8)
+            sendFrame(link, FrameType.HELLO, json)
+        }
+    }
+
+    private suspend fun sendFrame(link: BleLink, type: Byte, payload: ByteArray): Boolean {
+        val maxPacket = (link.mtu - 3).coerceIn(20, 509)
+        val chunks = BleProtocol.splitIntoChunks(link.nextSeq(), type, payload, maxPacket)
+        return link.writeMutex.withLock {
+            for (chunk in chunks) {
+                val ok = if (link.isServer) notifyChunk(link, chunk) else writeChunk(link, chunk)
+                if (!ok) return@withLock false
+            }
+            true
+        }
+    }
+
+    private suspend fun writeChunk(link: BleLink, bytes: ByteArray): Boolean {
+        val gatt = link.gatt ?: return false
+        val rx = link.rxChar ?: return false
+        val deferred = CompletableDeferred<Int>()
+        link.pendingWrite = deferred
+        val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            gatt.writeCharacteristic(rx, bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothStatusCodes.SUCCESS
+        } else {
+            @Suppress("DEPRECATION")
+            rx.value = bytes
+            rx.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+            @Suppress("DEPRECATION")
+            gatt.writeCharacteristic(rx)
+        }
+        if (!started) { link.pendingWrite = null; return false }
+        val status = withTimeoutOrNull(4000L) { deferred.await() }
+        link.pendingWrite = null
+        return status == BluetoothGatt.GATT_SUCCESS
+    }
+
+    private suspend fun notifyChunk(link: BleLink, bytes: ByteArray): Boolean {
+        val server = gattServer ?: return false
+        val tx = txChar ?: return false
+        val deferred = CompletableDeferred<Int>()
+        link.pendingNotify = deferred
+        val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            server.notifyCharacteristicChanged(link.device, tx, false, bytes) == BluetoothStatusCodes.SUCCESS
+        } else {
+            @Suppress("DEPRECATION")
+            tx.value = bytes
+            @Suppress("DEPRECATION")
+            server.notifyCharacteristicChanged(link.device, tx, false)
+        }
+        if (!started) { link.pendingNotify = null; return false }
+        val status = withTimeoutOrNull(4000L) { deferred.await() }
+        link.pendingNotify = null
+        return status == BluetoothGatt.GATT_SUCCESS
+    }
+
+    private fun handleIncomingPacket(link: BleLink, value: ByteArray) {
+        val frame = link.reassembler.onChunk(value) ?: return
+        scope.launch {
+            runCatching {
+                when (frame.type) {
+                    FrameType.HELLO -> handleHello(link, frame.payload)
+                    FrameType.ENC_TEXT -> handleEncText(link, frame.payload)
+                    FrameType.ENC_ACK -> handleEncAck(link, frame.payload)
+                    FrameType.ENC_PROFILE -> handleEncProfile(link, frame.payload)
+                    FrameType.ENC_TYPING -> handleEncTyping(link, frame.payload)
+                    FrameType.ENC_FILE_META -> handleEncFileMeta(link, frame.payload)
+                    FrameType.ENC_FILE_CHUNK -> handleEncFileChunk(link, frame.payload)
+                    FrameType.ENC_FILE_DONE -> handleEncFileDone(link, frame.payload)
+                    FrameType.ENC_REACTION -> handleEncReaction(link, frame.payload)
+                    FrameType.ENC_EDIT -> handleEncEdit(link, frame.payload)
+                    FrameType.ENC_DELETE -> handleEncDelete(link, frame.payload)
+                    FrameType.ENC_PIN -> handleEncPin(link, frame.payload)
+                    FrameType.ENC_WAVE -> handleEncWave(link, frame.payload)
+                    FrameType.MESH_BROADCAST -> handleMeshBroadcast(link, frame.payload)
+                    FrameType.PING -> Unit
+                }
+            }
+        }
+    }
+
+    private fun handleHello(link: BleLink, payload: ByteArray) {
+        val j = JSONObject(String(payload, Charsets.UTF_8))
+        val remotePeerId = j.getString("peerId")
+        val myPeerId = store.profile.value.peerId
+        if (remotePeerId == myPeerId) { closeLink(link); return }
+
+        val prevAddr = peerToAddr[remotePeerId]
+        if (prevAddr != null && prevAddr != link.address) {
+            val prevLink = linksByAddr[prevAddr]
+            if (prevLink != null && prevLink.ready) {
+                if (myPeerId > remotePeerId && !link.isServer) { closeLink(link); return }
+                else closeLink(prevLink)
+            }
+        }
+
+        val pubKey = j.getString("pubKey")
+        val nick = j.optString("nickname", "AirChat User").trim().ifEmpty { "AirChat User" }
+        val color = j.optInt("color", 0)
+        val emoji = j.optString("emoji", "⚡")
+        link.peerId = remotePeerId
+        link.sharedKey = crypto.deriveSharedKey(pubKey)
+        peerToAddr[remotePeerId] = link.address
+        store.upsertPeer(Peer(remotePeerId, nick, color, emoji, pubKey, crypto.safetyCode(pubKey), System.currentTimeMillis()))
+
+        val cur = scanMap[link.address]
+        scanMap[link.address] = NearbyDevice(
+            address = link.address,
+            displayName = nick,
+            peerId = remotePeerId,
+            colorIndex = color,
+            emoji = emoji,
+            rssi = cur?.rssi ?: -50,
+            isAirChatPeer = true,
+            isBonded = cur?.isBonded ?: false,
+            isConnected = true,
+            deviceHint = "Подключён • E2E 🔒",
+            lastSeen = System.currentTimeMillis()
+        )
+        emitConnected()
+        emitNearby()
+    }
+
+    private fun handleEncText(link: BleLink, payload: ByteArray) {
+        val key = link.sharedKey ?: return
+        val pid = link.peerId ?: return
+        val plain = crypto.decrypt(key, payload) ?: return
+        val j = JSONObject(String(plain, Charsets.UTF_8))
+        val msgId = j.getString("msgId")
+        val text = j.getString("text")
+        val ts = j.optLong("ts", System.currentTimeMillis())
+        val replyToId = j.optString("replyToId", "").ifEmpty { null }
+        val ttlSec = j.optInt("ttlSec", 0)
+        val expiresAt = if (ttlSec > 0) System.currentTimeMillis() + ttlSec * 1000L else 0L
+
+        val msg = ChatMessage(msgId, pid, false, MessageType.TEXT, text, timestamp = ts, status = MessageStatus.DELIVERED, replyToId = replyToId, expiresAt = expiresAt)
+        store.insertMessage(msg, markUnread = true)
+        onIncomingMessage?.invoke(msg, store.getPeer(pid)?.nickname ?: "AirChat")
+        sendAck(link, key, msgId, "DELIVERED")
+    }
+
+    private fun handleEncWave(link: BleLink, payload: ByteArray) {
+        val key = link.sharedKey ?: return
+        val pid = link.peerId ?: return
+        val plain = crypto.decrypt(key, payload) ?: return
+        val j = JSONObject(String(plain, Charsets.UTF_8))
+        val msgId = j.optString("msgId", UUID.randomUUID().toString())
+        val ts = j.optLong("ts", System.currentTimeMillis())
+        val msg = ChatMessage(msgId, pid, false, MessageType.WAVE, "👋", timestamp = ts, status = MessageStatus.DELIVERED)
+        store.insertMessage(msg, markUnread = true)
+        val name = store.getPeer(pid)?.nickname ?: "AirChat"
+        onWaveReceived?.invoke(pid, name)
+        sendAck(link, key, msgId, "DELIVERED")
+    }
+
+    private fun handleEncAck(link: BleLink, payload: ByteArray) {
+        val key = link.sharedKey ?: return
+        val pid = link.peerId ?: return
+        val plain = crypto.decrypt(key, payload) ?: return
+        val j = JSONObject(String(plain, Charsets.UTF_8))
+        val msgId = j.getString("msgId")
+        val status = runCatching { MessageStatus.valueOf(j.getString("status")) }.getOrDefault(MessageStatus.DELIVERED)
+        if (status == MessageStatus.READ) store.markOutgoingReadUpTo(pid, msgId)
+        else store.updateMessageStatus(msgId, MessageStatus.DELIVERED)
+    }
+
+    private fun handleEncReaction(link: BleLink, payload: ByteArray) {
+        val key = link.sharedKey ?: return
+        val pid = link.peerId ?: return
+        val plain = crypto.decrypt(key, payload) ?: return
+        val j = JSONObject(String(plain, Charsets.UTF_8))
+        store.setReaction(j.getString("msgId"), pid, j.optString("emoji", ""))
+    }
+
+    private fun handleEncEdit(link: BleLink, payload: ByteArray) {
+        val key = link.sharedKey ?: return
+        val plain = crypto.decrypt(key, payload) ?: return
+        val j = JSONObject(String(plain, Charsets.UTF_8))
+        store.editMessage(j.getString("msgId"), j.getString("newText"))
+    }
+
+    private fun handleEncDelete(link: BleLink, payload: ByteArray) {
+        val key = link.sharedKey ?: return
+        val plain = crypto.decrypt(key, payload) ?: return
+        val j = JSONObject(String(plain, Charsets.UTF_8))
+        store.deleteMessage(j.getString("msgId"))
+    }
+
+    private fun handleEncPin(link: BleLink, payload: ByteArray) {
+        val key = link.sharedKey ?: return
+        val pid = link.peerId ?: return
+        val plain = crypto.decrypt(key, payload) ?: return
+        val j = JSONObject(String(plain, Charsets.UTF_8))
+        val id = j.optString("msgId", "").ifEmpty { null }
+        store.setPinned(pid, id)
+    }
+
+    private fun handleMeshBroadcast(fromLink: BleLink, payload: ByteArray) {
+        val j = JSONObject(String(payload, Charsets.UTF_8))
+        val id = j.getString("id")
+        val now = System.currentTimeMillis()
+        if (seenMeshIds.putIfAbsent(id, now) != null) return
+
+        val originId = j.getString("originId")
+        val ttl = j.optInt("ttl", 1)
+        val hops = (BleConstants.MESH_MAX_HOPS - ttl).coerceAtLeast(0)
+        val msg = MeshMessage(
+            id = id,
+            originId = originId,
+            nickname = j.optString("nick", "AirChat"),
+            colorIndex = j.optInt("color", 0),
+            emoji = j.optString("emoji", "⚡"),
+            text = j.getString("text"),
+            timestamp = j.optLong("ts", now),
+            hops = hops,
+            isMine = originId == store.profile.value.peerId
+        )
+        store.insertMeshMessage(msg)
+        if (!msg.isMine) onMeshReceived?.invoke(msg)
+
+        if (ttl > 1) {
+            j.put("ttl", ttl - 1)
+            val relayBytes = j.toString().toByteArray(Charsets.UTF_8)
+            linksByAddr.values.filter { it.ready && it.address != fromLink.address }.forEach { other ->
+                scope.launch { sendFrame(other, FrameType.MESH_BROADCAST, relayBytes) }
+            }
+        }
+    }
+
+    private fun handleEncProfile(link: BleLink, payload: ByteArray) {
+        val key = link.sharedKey ?: return
+        val pid = link.peerId ?: return
+        val existing = store.getPeer(pid) ?: return
+        val plain = crypto.decrypt(key, payload) ?: return
+        val j = JSONObject(String(plain, Charsets.UTF_8))
+        val nick = j.optString("nickname", existing.nickname).trim().ifEmpty { existing.nickname }
+        val color = j.optInt("color", existing.colorIndex)
+        val emoji = j.optString("emoji", existing.emoji)
+        store.upsertPeer(existing.copy(nickname = nick, colorIndex = color, emoji = emoji, lastSeen = System.currentTimeMillis()))
+        scanMap[link.address]?.let {
+            scanMap[link.address] = it.copy(displayName = nick, colorIndex = color, emoji = emoji, lastSeen = System.currentTimeMillis())
+            emitNearby()
+        }
+    }
+
+    private fun handleEncTyping(link: BleLink, payload: ByteArray) {
+        val key = link.sharedKey ?: return
+        val pid = link.peerId ?: return
+        val plain = crypto.decrypt(key, payload) ?: return
+        val mode = runCatching {
+            TypingMode.valueOf(JSONObject(String(plain, Charsets.UTF_8)).optString("mode", "OFF"))
+        }.getOrDefault(TypingMode.OFF)
+        typingJobs.remove(pid)?.cancel()
+        if (mode != TypingMode.OFF) {
+            _typingModes.value = _typingModes.value + (pid to mode)
+            typingJobs[pid] = scope.launch {
+                delay(4500L)
+                _typingModes.value = _typingModes.value - pid
+            }
+        } else {
+            _typingModes.value = _typingModes.value - pid
+        }
+    }
+
+    private fun handleEncFileMeta(link: BleLink, payload: ByteArray) {
+        val key = link.sharedKey ?: return
+        val pid = link.peerId ?: return
+        val plain = crypto.decrypt(key, payload) ?: return
+        val j = JSONObject(String(plain, Charsets.UTF_8))
+        val size = j.getLong("size")
+        if (size <= 0 || size > BleConstants.MAX_FILE_BYTES) return
+        val fileId = j.getString("fileId")
+        val msgId = j.getString("msgId")
+        val fileName = store.sanitizeFileName(j.getString("fileName"))
+        val mime = j.optString("mime", "application/octet-stream")
+        val isImage = j.optBoolean("isImage", false)
+        val isVoice = j.optBoolean("isVoice", false)
+        val durationMs = j.optLong("durationMs", 0L)
+        val waveform = j.optString("waveform", "")
+        val replyToId = j.optString("replyToId", "").ifEmpty { null }
+        val ttlSec = j.optInt("ttlSec", 0)
+        val expiresAt = if (ttlSec > 0) System.currentTimeMillis() + ttlSec * 1000L else 0L
+        val ts = j.optLong("ts", System.currentTimeMillis())
+        val outFile = store.createIncomingFile(fileId, fileName)
+        if (outFile.exists()) outFile.delete()
+        incomingFiles[fileId] = IncomingFileState(msgId, pid, outFile, fileName, mime, size, isImage, isVoice, durationMs, waveform, replyToId, expiresAt, ts)
+        updateProgress(msgId, 0.01f)
+        val type = when { isVoice -> MessageType.VOICE; isImage -> MessageType.IMAGE; else -> MessageType.FILE }
+        store.insertMessage(
+            ChatMessage(msgId, pid, false, type, "", outFile.absolutePath, fileName, mime, size, ts, MessageStatus.SENDING, replyToId, durationMs = durationMs, waveform = waveform, expiresAt = expiresAt),
+            markUnread = false
+        )
+    }
+
+    private fun handleEncFileChunk(link: BleLink, payload: ByteArray) {
+        val key = link.sharedKey ?: return
+        val plain = crypto.decrypt(key, payload) ?: return
+        val bb = ByteBuffer.wrap(plain)
+        if (bb.remaining() < 6) return
+        val idLen = bb.get().toInt() and 0xFF
+        if (bb.remaining() < idLen + 4) return
+        val idBytes = ByteArray(idLen)
+        bb.get(idBytes)
+        val fileId = String(idBytes, Charsets.UTF_8)
+        val offset = bb.int.toLong()
+        val state = incomingFiles[fileId] ?: return
+        val data = ByteArray(bb.remaining())
+        bb.get(data)
+        if (offset < 0L || offset + data.size > state.expectedSize + 1024L) return
+
+        RandomAccessFile(state.file, "rw").use { raf ->
+            raf.seek(offset)
+            raf.write(data)
+        }
+        state.receivedBytes = maxOf(state.receivedBytes, offset + data.size)
+        updateProgress(state.msgId, (state.receivedBytes.toFloat() / state.expectedSize).coerceIn(0f, 0.99f))
+    }
+
+    private fun handleEncFileDone(link: BleLink, payload: ByteArray) {
+        val key = link.sharedKey ?: return
+        val pid = link.peerId ?: return
+        val plain = crypto.decrypt(key, payload) ?: return
+        val j = JSONObject(String(plain, Charsets.UTF_8))
+        val fileId = j.getString("fileId")
+        val state = incomingFiles.remove(fileId) ?: return
+        updateProgress(state.msgId, null)
+        val type = when { state.isVoice -> MessageType.VOICE; state.isImage -> MessageType.IMAGE; else -> MessageType.FILE }
+        val msg = ChatMessage(state.msgId, pid, false, type, "", state.file.absolutePath, state.fileName, state.mimeType, state.file.length(), state.timestamp, MessageStatus.DELIVERED, state.replyToId, durationMs = state.durationMs, waveform = state.waveform, expiresAt = state.expiresAt)
+        store.insertMessage(msg, markUnread = true)
+        onIncomingMessage?.invoke(msg, store.getPeer(pid)?.nickname ?: "AirChat")
+        sendAck(link, key, state.msgId, "DELIVERED")
+    }
+
+    private fun sendAck(link: BleLink, key: ByteArray, msgId: String, status: String) {
+        val ack = JSONObject().put("msgId", msgId).put("status", status).toString().toByteArray(Charsets.UTF_8)
+        scope.launch { sendFrame(link, FrameType.ENC_ACK, crypto.encrypt(key, ack)) }
+    }
+
+    private fun updateProgress(msgId: String, value: Float?) {
+        val next = _transferProgress.value.toMutableMap()
+        if (value == null) next.remove(msgId) else next[msgId] = value
+        _transferProgress.value = next
+    }
+
+    private fun closeLink(link: BleLink) {
+        linksByAddr.remove(link.address, link)
+        link.peerId?.let { pid ->
+            if (peerToAddr[pid] == link.address) peerToAddr.remove(pid)
+            _typingModes.value = _typingModes.value - pid
+        }
+        link.pendingWrite?.cancel()
+        link.pendingDesc?.cancel()
+        link.pendingNotify?.cancel()
+        link.reassembler.clear()
+        runCatching { link.gatt?.close() }
+        _connectingAddresses.value = _connectingAddresses.value - link.address
+        scanMap[link.address]?.let {
+            scanMap[link.address] = it.copy(isConnected = false, deviceHint = if (it.isAirChatPeer) "AirChat BT • в сети" else it.deviceHint)
+        }
+        emitConnected()
+        emitNearby()
+    }
+
+    private fun emitConnected() {
+        _connectedPeerIds.value = linksByAddr.values.filter { it.ready && it.peerId != null }.mapNotNull { it.peerId }.toSet()
+    }
+
+    private fun emitNearby() {
+        _nearbyDevices.value = scanMap.values.sortedWith(
+            compareByDescending<NearbyDevice> { it.isConnected }
+                .thenByDescending { it.isAirChatPeer }
+                .thenByDescending { it.rssi }
+        )
+    }
+
+    private val advertiseCallback = object : AdvertiseCallback() {
+        override fun onStartFailure(errorCode: Int) {
+            _lastError.value = "BLE-раздача не запустилась (код $errorCode)"
+        }
+    }
+
+    private val scanCallback = object : ScanCallback() {
+        override fun onScanResult(callbackType: Int, result: ScanResult?) {
+            result ?: return
+            val dev = result.device ?: return
+            val resolved = DeviceNameResolver.resolve(dev, result.scanRecord, PermissionHelper.hasConnect(appContext))
+            val existing = scanMap[dev.address]
+            val keepAirChat = resolved.isAirChat || (existing?.isAirChatPeer == true)
+            val connected = linksByAddr[dev.address]?.ready == true
+            val newItem = NearbyDevice(
+                address = dev.address,
+                displayName = if (resolved.isAirChat) resolved.displayName else existing?.takeIf { it.isAirChatPeer }?.displayName ?: resolved.displayName,
+                peerId = existing?.peerId,
+                colorIndex = if (resolved.isAirChat) resolved.colorIndex else existing?.takeIf { it.isAirChatPeer }?.colorIndex ?: resolved.colorIndex,
+                emoji = existing?.emoji ?: if (keepAirChat) "⚡" else "📡",
+                rssi = result.rssi,
+                isAirChatPeer = keepAirChat,
+                isBonded = existing?.isBonded ?: (try { dev.bondState == BluetoothDevice.BOND_BONDED } catch (_: SecurityException) { false }),
+                isConnected = connected,
+                deviceHint = when { connected -> "Подключён • E2E 🔒"; keepAirChat -> "AirChat BT • в сети"; else -> resolved.hint },
+                lastSeen = System.currentTimeMillis()
+            )
+            scanMap[dev.address] = newItem
+            emitNearby()
+        }
+
+        override fun onScanFailed(errorCode: Int) {
+            _isScanning.value = false
+            _lastError.value = "Ошибка сканирования BLE (код $errorCode)"
+        }
+    }
+
+    private val serverCallback = object : BluetoothGattServerCallback() {
+        override fun onServiceAdded(status: Int, service: BluetoothGattService?) {
+            if (status == BluetoothGatt.GATT_SUCCESS) startAdvertising()
+        }
+
+        override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
+            if (newState == BluetoothProfile.STATE_CONNECTED) {
+                linksByAddr.putIfAbsent(device.address, BleLink(device.address, device, isServer = true))
+            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                linksByAddr[device.address]?.let { if (it.isServer) closeLink(it) }
+            }
+        }
+
+        override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
+            linksByAddr[device.address]?.mtu = mtu
+        }
+
+        override fun onDescriptorReadRequest(device: BluetoothDevice, requestId: Int, offset: Int, descriptor: BluetoothGattDescriptor) {
+            gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+        }
+
+        override fun onDescriptorWriteRequest(device: BluetoothDevice, requestId: Int, descriptor: BluetoothGattDescriptor, preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray?) {
+            if (responseNeeded) gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
+            val link = linksByAddr[device.address] ?: return
+            if (descriptor.uuid == BleConstants.CCCD_UUID && value != null && value.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)) {
+                link.ready = true
+                sendHello(link)
+            }
+        }
+
+        override fun onCharacteristicWriteRequest(device: BluetoothDevice, requestId: Int, characteristic: BluetoothGattCharacteristic, preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray?) {
+            if (responseNeeded) gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
+            if (characteristic.uuid == BleConstants.RX_CHAR_UUID && value != null) {
+                val link = linksByAddr.getOrPut(device.address) { BleLink(device.address, device, isServer = true) }
+                handleIncomingPacket(link, value)
+            }
+        }
+
+        override fun onNotificationSent(device: BluetoothDevice, status: Int) {
+            linksByAddr[device.address]?.pendingNotify?.complete(status)
+        }
+    }
+
+    private val clientCallback = object : BluetoothGattCallback() {
+        override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+            val addr = gatt.device.address
+            val link = linksByAddr[addr] ?: return
+            if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
+                retryCounts.remove(addr)
+                _connectingAddresses.value = _connectingAddresses.value - addr
+                gatt.requestMtu(512)
+                scope.launch {
+                    delay(1500L)
+                    if (link.servicesTriggered.compareAndSet(false, true)) runCatching { gatt.discoverServices() }
+                }
+            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                closeLink(link)
+                if (status == 133 && (retryCounts[addr] ?: 0) < 1) {
+                    retryCounts[addr] = (retryCounts[addr] ?: 0) + 1
+                    scope.launch { delay(600L); connectToAddress(addr) }
+                }
+            }
+        }
+
+        override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+            val link = linksByAddr[gatt.device.address] ?: return
+            if (status == BluetoothGatt.GATT_SUCCESS) link.mtu = mtu
+            if (link.servicesTriggered.compareAndSet(false, true)) runCatching { gatt.discoverServices() }
+        }
+
+        override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+            val link = linksByAddr[gatt.device.address] ?: return
+            if (status != BluetoothGatt.GATT_SUCCESS) { closeLink(link); return }
+            val service = gatt.getService(BleConstants.SERVICE_UUID) ?: run {
+                _lastError.value = "На этом устройстве не запущен AirChat BT"
+                closeLink(link); return
+            }
+            val rx = service.getCharacteristic(BleConstants.RX_CHAR_UUID)
+            val tx = service.getCharacteristic(BleConstants.TX_CHAR_UUID)
+            if (rx == null || tx == null) { closeLink(link); return }
+            link.rxChar = rx
+            gatt.setCharacteristicNotification(tx, true)
+            val cccd = tx.getDescriptor(BleConstants.CCCD_UUID) ?: run {
+                link.ready = true; sendHello(link); return
+            }
+            scope.launch {
+                val deferred = CompletableDeferred<Int>()
+                link.pendingDesc = deferred
+                val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    gatt.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == BluetoothStatusCodes.SUCCESS
+                } else {
+                    @Suppress("DEPRECATION") cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                    @Suppress("DEPRECATION") gatt.writeDescriptor(cccd)
+                }
+                if (started) withTimeoutOrNull(4000L) { deferred.await() }
+                link.pendingDesc = null
+                link.ready = true
+                sendHello(link)
+            }
+        }
+
+        override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+            linksByAddr[gatt.device.address]?.pendingDesc?.complete(status)
+        }
+
+        override fun onCharacteristicWrite(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
+            linksByAddr[gatt.device.address]?.pendingWrite?.complete(status)
+        }
+
+        override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray) {
+            if (characteristic.uuid == BleConstants.TX_CHAR_UUID) {
+                linksByAddr[gatt.device.address]?.let { handleIncomingPacket(it, value) }
+            }
+        }
+
+        @Deprecated("Deprecated in Java")
+        @Suppress("DEPRECATION")
+        override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU && characteristic.uuid == BleConstants.TX_CHAR_UUID) {
+                characteristic.value?.let { data -> linksByAddr[gatt.device.address]?.let { handleIncomingPacket(it, data) } }
+            }
+        }
+    }
+
+    companion object {
+        @Volatile private var INSTANCE: BleManager? = null
+        fun getInstance(context: Context): BleManager =
+            INSTANCE ?: synchronized(this) { INSTANCE ?: BleManager(context).also { INSTANCE = it } }
+    }
+}

@@ -1,1 +1,191 @@
-package com.airchat.bt.service\n\nimport android.app.NotificationChannel\nimport android.app.NotificationManager\nimport android.app.PendingIntent\nimport android.app.Service\nimport android.bluetooth.BluetoothAdapter\nimport android.content.BroadcastReceiver\nimport android.content.Context\nimport android.content.Intent\nimport android.content.IntentFilter\nimport android.content.pm.ServiceInfo\nimport android.os.Build\nimport android.os.IBinder\nimport androidx.core.app.NotificationCompat\nimport androidx.core.content.ContextCompat\nimport com.airchat.bt.MainActivity\nimport com.airchat.bt.ble.BleManager\nimport com.airchat.bt.ble.PermissionHelper\nimport com.airchat.bt.data.ChatMessage\nimport com.airchat.bt.data.MessageType\nimport kotlinx.coroutines.*\nimport kotlinx.coroutines.flow.collectLatest\n\nclass MessengerService : Service() {\n    private lateinit var ble: BleManager\n    private lateinit var notifManager: NotificationManager\n    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)\n\n    private val btReceiver = object : BroadcastReceiver() {\n        override fun onReceive(context: Context?, intent: Intent?) {\n            if (intent?.action == BluetoothAdapter.ACTION_STATE_CHANGED) {\n                val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)\n                ble.refreshBluetoothState()\n                when (state) {\n                    BluetoothAdapter.STATE_ON -> ble.startAll()\n                    BluetoothAdapter.STATE_OFF -> ble.stopAll()\n                }\n            }\n        }\n    }\n\n    override fun onCreate() {\n        super.onCreate()\n        notifManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager\n        createChannels()\n        ble = BleManager.getInstance(this)\n        ble.onIncomingMessage = { msg, senderName -> showIncomingNotification(msg, senderName) }\n\n        ContextCompat.registerReceiver(\n            this,\n            btReceiver,\n            IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),\n            ContextCompat.RECEIVER_NOT_EXPORTED\n        )\n\n        serviceScope.launch {\n            ble.connectedPeerIds.collectLatest { connected ->\n                updateServiceNotification(connected.size)\n            }\n        }\n    }\n\n    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {\n        if (intent?.action == ACTION_STOP) {\n            ble.stopAll()\n            stopSelf()\n            return START_NOT_STICKY\n        }\n        promoteToForeground(ble.connectedPeerIds.value.size)\n        ble.startAll()\n        return START_STICKY\n    }\n\n    private fun promoteToForeground(onlineCount: Int) {\n        val notif = buildServiceNotification(onlineCount)\n        try {\n            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && PermissionHelper.hasConnect(this)) {\n                startForeground(SERVICE_NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)\n            } else {\n                startForeground(SERVICE_NOTIF_ID, notif)\n            }\n        } catch (_: Exception) {\n        }\n    }\n\n    private fun updateServiceNotification(onlineCount: Int) {\n        if (!PermissionHelper.hasNotifications(this)) return\n        notifManager.notify(SERVICE_NOTIF_ID, buildServiceNotification(onlineCount))\n    }\n\n    private fun buildServiceNotification(onlineCount: Int) = NotificationCompat.Builder(this, CHANNEL_SERVICE)\n        .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)\n        .setContentTitle("AirChat BT Р°РєС‚РёРІРµРЅ")\n        .setContentText(\n            if (onlineCount > 0) "РџРѕРґРєР»СЋС‡РµРЅРѕ СЃРѕР±РµСЃРµРґРЅРёРєРѕРІ: $onlineCount вЂў E2E рџ”’"\n            else "РџРѕРёСЃРє СѓСЃС‚СЂРѕР№СЃС‚РІ AirChat СЂСЏРґРѕРјвЂ¦"\n        )\n        .setOngoing(true)\n        .setPriority(NotificationCompat.PRIORITY_LOW)\n        .setContentIntent(openAppIntent(null))\n        .build()\n\n    private fun showIncomingNotification(msg: ChatMessage, senderName: String) {\n        if (isAppInForeground && activePeerId == msg.peerId) return\n        if (!PermissionHelper.hasNotifications(this)) return\n        val preview = when (msg.type) {\n            MessageType.IMAGE -> "рџ“· Р¤РѕС‚РѕРіСЂР°С„РёСЏ"\n            MessageType.FILE -> "рџ“Ћ ${msg.fileName ?: "Р¤Р°Р№Р»"}"\n            MessageType.TEXT -> msg.text\n        }\n        val notif = NotificationCompat.Builder(this, CHANNEL_MESSAGES)\n            .setSmallIcon(android.R.drawable.stat_notify_chat)\n            .setContentTitle(senderName)\n            .setContentText(preview)\n            .setAutoCancel(true)\n            .setPriority(NotificationCompat.PRIORITY_HIGH)\n            .setDefaults(NotificationCompat.DEFAULT_ALL)\n            .setContentIntent(openAppIntent(msg.peerId))\n            .build()\n        notifManager.notify(msg.peerId.hashCode(), notif)\n    }\n\n    private fun openAppIntent(peerId: String?): PendingIntent {\n        val intent = Intent(this, MainActivity::class.java).apply {\n            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP\n            if (peerId != null) putExtra(EXTRA_PEER_ID, peerId)\n        }\n        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE\n        return PendingIntent.getActivity(this, peerId?.hashCode() ?: 0, intent, flags)\n    }\n\n    private fun createChannels() {\n        val serviceCh = NotificationChannel(CHANNEL_SERVICE, "Р¤РѕРЅРѕРІР°СЏ СЂР°Р±РѕС‚Р° Bluetooth", NotificationManager.IMPORTANCE_LOW).apply {\n            setShowBadge(false)\n        }\n        val msgCh = NotificationChannel(CHANNEL_MESSAGES, "Р’С…РѕРґСЏС‰РёРµ СЃРѕРѕР±С‰РµРЅРёСЏ", NotificationManager.IMPORTANCE_HIGH).apply {\n            enableVibration(true)\n        }\n        notifManager.createNotificationChannel(serviceCh)\n        notifManager.createNotificationChannel(msgCh)\n    }\n\n    override fun onDestroy() {\n        try { unregisterReceiver(btReceiver) } catch (_: Exception) {}\n        ble.onIncomingMessage = null\n        serviceScope.cancel()\n        super.onDestroy()\n    }\n\n    override fun onBind(intent: Intent?): IBinder? = null\n\n    companion object {\n        const val CHANNEL_SERVICE = "airchat_service"\n        const val CHANNEL_MESSAGES = "airchat_messages"\n        const val SERVICE_NOTIF_ID = 101\n        const val ACTION_STOP = "com.airchat.bt.STOP"\n        const val EXTRA_PEER_ID = "extra_peer_id"\n\n        @Volatile var isAppInForeground: Boolean = false\n        @Volatile var activePeerId: String? = null\n\n        fun start(context: Context) {\n            val intent = Intent(context, MessengerService::class.java)\n            ContextCompat.startForegroundService(context, intent)\n        }\n    }\n}
+package com.airchat.bt.service
+
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.bluetooth.BluetoothAdapter
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.airchat.bt.MainActivity
+import com.airchat.bt.ble.BleManager
+import com.airchat.bt.ble.PermissionHelper
+import com.airchat.bt.data.ChatMessage
+import com.airchat.bt.data.MeshMessage
+import com.airchat.bt.data.MessageType
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.collectLatest
+
+class MessengerService : Service() {
+    private lateinit var ble: BleManager
+    private lateinit var notifManager: NotificationManager
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private val btReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == BluetoothAdapter.ACTION_STATE_CHANGED) {
+                val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+                ble.refreshBluetoothState()
+                when (state) {
+                    BluetoothAdapter.STATE_ON -> ble.startAll()
+                    BluetoothAdapter.STATE_OFF -> ble.stopAll()
+                }
+            }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        notifManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        createChannels()
+        ble = BleManager.getInstance(this)
+        ble.onIncomingMessage = { msg, senderName ->
+            if (isAppInForeground && activePeerId == msg.peerId) {
+                ble.sendReadAck(msg.peerId, msg.id)
+            } else {
+                showIncomingNotification(msg, senderName)
+            }
+        }
+        ble.onWaveReceived = { peerId, senderName ->
+            vibrateBurst()
+            if (!isAppInForeground || activePeerId != peerId) {
+                showSimpleNotification(peerId.hashCode() + 7, senderName, "👋 Помахал(а) тебе!", peerId)
+            }
+        }
+        ble.onMeshReceived = { mesh ->
+            if (!isAppInForeground || activeTab != 1) {
+                val hopText = if (mesh.hops > 0) " (через ${mesh.hops} уз.)" else ""
+                showSimpleNotification(9001, "📡 Эфир • ${mesh.nickname}$hopText", mesh.text, null)
+            }
+        }
+
+        ContextCompat.registerReceiver(this, btReceiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED), ContextCompat.RECEIVER_NOT_EXPORTED)
+
+        serviceScope.launch {
+            ble.connectedPeerIds.collectLatest { connected -> updateServiceNotification(connected.size) }
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            ble.stopAll(); stopSelf(); return START_NOT_STICKY
+        }
+        promoteToForeground(ble.connectedPeerIds.value.size)
+        ble.startAll()
+        return START_STICKY
+    }
+
+    private fun promoteToForeground(onlineCount: Int) {
+        val notif = buildServiceNotification(onlineCount)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && PermissionHelper.hasConnect(this)) {
+                startForeground(SERVICE_NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+            } else startForeground(SERVICE_NOTIF_ID, notif)
+        }
+    }
+
+    private fun updateServiceNotification(onlineCount: Int) {
+        if (!PermissionHelper.hasNotifications(this)) return
+        notifManager.notify(SERVICE_NOTIF_ID, buildServiceNotification(onlineCount))
+    }
+
+    private fun buildServiceNotification(onlineCount: Int) = NotificationCompat.Builder(this, CHANNEL_SERVICE)
+        .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+        .setContentTitle("AirChat BT v3 активен")
+        .setContentText(if (onlineCount > 0) "В сети: $onlineCount • Mesh + E2E 🔒" else "Радар и Эфир работают…")
+        .setOngoing(true)
+        .setPriority(NotificationCompat.PRIORITY_LOW)
+        .setContentIntent(openAppIntent(null))
+        .build()
+
+    private fun showIncomingNotification(msg: ChatMessage, senderName: String) {
+        val preview = when (msg.type) {
+            MessageType.IMAGE -> "📷 Фотография"
+            MessageType.VOICE -> "🎤 Голосовое сообщение"
+            MessageType.WAVE -> "👋 Помахал(а) вам!"
+            MessageType.FILE -> "📎 ${msg.fileName ?: "Файл"}"
+            MessageType.TEXT -> msg.text
+        }
+        showSimpleNotification(msg.peerId.hashCode(), senderName, preview, msg.peerId)
+    }
+
+    private fun showSimpleNotification(id: Int, title: String, text: String, peerId: String?) {
+        if (!PermissionHelper.hasNotifications(this)) return
+        val notif = NotificationCompat.Builder(this, CHANNEL_MESSAGES)
+            .setSmallIcon(android.R.drawable.stat_notify_chat)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setContentIntent(openAppIntent(peerId))
+            .build()
+        notifManager.notify(id, notif)
+    }
+
+    private fun vibrateBurst() {
+        runCatching {
+            val vib = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                (getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager).defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+            }
+            vib.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 90, 70, 140), -1))
+        }
+    }
+
+    private fun openAppIntent(peerId: String?): PendingIntent {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            if (peerId != null) putExtra(EXTRA_PEER_ID, peerId)
+        }
+        return PendingIntent.getActivity(this, peerId?.hashCode() ?: 0, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+    }
+
+    private fun createChannels() {
+        notifManager.createNotificationChannel(
+            NotificationChannel(CHANNEL_SERVICE, "Фоновая работа Bluetooth", NotificationManager.IMPORTANCE_LOW).apply { setShowBadge(false) }
+        )
+        notifManager.createNotificationChannel(
+            NotificationChannel(CHANNEL_MESSAGES, "Входящие сообщения", NotificationManager.IMPORTANCE_HIGH).apply { enableVibration(true) }
+        )
+    }
+
+    override fun onDestroy() {
+        runCatching { unregisterReceiver(btReceiver) }
+        ble.onIncomingMessage = null
+        ble.onWaveReceived = null
+        ble.onMeshReceived = null
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    companion object {
+        const val CHANNEL_SERVICE = "airchat_service"
+        const val CHANNEL_MESSAGES = "airchat_messages"
+        const val SERVICE_NOTIF_ID = 101
+        const val ACTION_STOP = "com.airchat.bt.STOP"
+        const val EXTRA_PEER_ID = "extra_peer_id"
+
+        @Volatile var isAppInForeground: Boolean = false
+        @Volatile var activePeerId: String? = null
+        @Volatile var activeTab: Int = 0
+
+        fun start(context: Context) {
+            ContextCompat.startForegroundService(context, Intent(context, MessengerService::class.java))
+        }
+    }
+}

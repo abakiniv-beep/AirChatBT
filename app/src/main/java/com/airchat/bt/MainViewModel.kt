@@ -1,1 +1,192 @@
-package com.airchat.bt\n\nimport android.app.Application\nimport android.net.Uri\nimport androidx.lifecycle.AndroidViewModel\nimport androidx.lifecycle.viewModelScope\nimport com.airchat.bt.ble.BleManager\nimport com.airchat.bt.ble.PermissionHelper\nimport com.airchat.bt.data.ChatMessage\nimport com.airchat.bt.data.LocalStore\nimport com.airchat.bt.data.MessageType\nimport com.airchat.bt.data.NearbyDevice\nimport com.airchat.bt.data.Peer\nimport com.airchat.bt.data.UserProfile\nimport com.airchat.bt.service.MessengerService\nimport kotlinx.coroutines.Dispatchers\nimport kotlinx.coroutines.flow.*\nimport kotlinx.coroutines.launch\n\nclass MainViewModel(application: Application) : AndroidViewModel(application) {\n    private val app = application\n    private val store = LocalStore.getInstance(app)\n    private val ble = BleManager.getInstance(app)\n\n    val profile: StateFlow<UserProfile> = store.profile\n    val peers: StateFlow<List<Peer>> = store.peers\n    val messages: StateFlow<Map<String, List<ChatMessage>>> = store.messages\n\n    val nearbyDevices: StateFlow<List<NearbyDevice>> = ble.nearbyDevices\n    val connectedPeerIds: StateFlow<Set<String>> = ble.connectedPeerIds\n    val connectingAddresses: StateFlow<Set<String>> = ble.connectingAddresses\n    val typingPeerIds: StateFlow<Set<String>> = ble.typingPeerIds\n    val transferProgress: StateFlow<Map<String, Float>> = ble.transferProgress\n    val bluetoothEnabled: StateFlow<Boolean> = ble.bluetoothEnabled\n    val isScanning: StateFlow<Boolean> = ble.isScanning\n    val isAdvertising: StateFlow<Boolean> = ble.isAdvertising\n\n    private val _selectedPeerId = MutableStateFlow<String?>(null)\n    val selectedPeerId: StateFlow<String?> = _selectedPeerId.asStateFlow()\n\n    private val _permissionsGranted = MutableStateFlow(PermissionHelper.hasAllCore(app))\n    val permissionsGranted: StateFlow<Boolean> = _permissionsGranted.asStateFlow()\n\n    private val _toastMessage = MutableStateFlow<String?>(null)\n    val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()\n\n    private var pendingOpenAddress: String? = null\n\n    init {\n        viewModelScope.launch {\n            ble.lastError.filterNotNull().collect { err ->\n                _toastMessage.value = err\n                ble.clearError()\n            }\n        }\n        viewModelScope.launch {\n            ble.nearbyDevices.collect { list ->\n                val targetAddr = pendingOpenAddress ?: return@collect\n                val match = list.firstOrNull { it.address == targetAddr }\n                if (match != null && match.isConnected && match.peerId != null) {\n                    pendingOpenAddress = null\n                    openChat(match.peerId)\n                }\n            }\n        }\n    }\n\n    fun consumeToast() {\n        _toastMessage.value = null\n    }\n\n    fun postToast(msg: String) {\n        _toastMessage.value = msg\n    }\n\n    fun onPermissionsUpdated() {\n        val granted = PermissionHelper.hasAllCore(app)\n        _permissionsGranted.value = granted\n        ble.refreshBluetoothState()\n        if (granted) {\n            MessengerService.start(app)\n            ble.startAll()\n        }\n    }\n\n    fun refreshScan() {\n        ble.refreshBluetoothState()\n        if (!PermissionHelper.hasAllCore(app)) return\n        MessengerService.start(app)\n        ble.forceRefreshScan()\n    }\n\n    fun saveProfile(nickname: String, colorIndex: Int, emoji: String) {\n        store.saveProfile(nickname, colorIndex, emoji)\n        ble.refreshAdvertisingForProfile()\n    }\n\n    fun onDeviceClicked(device: NearbyDevice) {\n        if (!device.isAirChatPeer) {\n            _toastMessage.value = "РќР° В«${device.displayName}В» РЅРµ Р·Р°РїСѓС‰РµРЅ AirChat BT"\n            return\n        }\n        if (device.isConnected && device.peerId != null) {\n            openChat(device.peerId)\n            return\n        }\n        pendingOpenAddress = device.address\n        ble.connectToAddress(device.address)\n        _toastMessage.value = "РџРѕРґРєР»СЋС‡Р°РµРјСЃСЏ Рє ${device.displayName}вЂ¦"\n    }\n\n    fun openChat(peerId: String) {\n        _selectedPeerId.value = peerId\n        MessengerService.activePeerId = peerId\n        store.markConversationRead(peerId)\n        ble.connectToPeerId(peerId)\n    }\n\n    fun closeChat() {\n        _selectedPeerId.value?.let { ble.sendTyping(it, false) }\n        _selectedPeerId.value = null\n        MessengerService.activePeerId = null\n    }\n\n    fun sendText(peerId: String, text: String) {\n        ble.sendTextMessage(peerId, text)\n    }\n\n    fun retryMessage(msg: ChatMessage) {\n        if (msg.type == MessageType.TEXT) {\n            ble.sendTextMessage(msg.peerId, msg.text, existingMsgId = msg.id)\n        } else {\n            _toastMessage.value = "Р’С‹Р±РµСЂРёС‚Рµ С„Р°Р№Р» Р·Р°РЅРѕРІРѕ РґР»СЏ РїРѕРІС‚РѕСЂРЅРѕР№ РѕС‚РїСЂР°РІРєРё"\n        }\n    }\n\n    fun sendTyping(peerId: String, typing: Boolean) {\n        ble.sendTyping(peerId, typing)\n    }\n\n    fun reconnectPeer(peerId: String) {\n        val started = ble.connectToPeerId(peerId)\n        _toastMessage.value = if (started) "РџРµСЂРµРїРѕРґРєР»СЋС‡РµРЅРёРµвЂ¦" else "РЎРѕР±РµСЃРµРґРЅРёРє СЃРµР№С‡Р°СЃ РІРЅРµ Р·РѕРЅС‹ Bluetooth"\n    }\n\n    fun sendMedia(peerId: String, uri: Uri, forceImage: Boolean) {\n        viewModelScope.launch(Dispatchers.IO) {\n            val res = store.prepareOutgoingMedia(uri, forceImage)\n            res.onSuccess { media ->\n                ble.sendMediaMessage(peerId, media)\n            }.onFailure { e ->\n                _toastMessage.value = e.message ?: "РќРµ СѓРґР°Р»РѕСЃСЊ РїРѕРґРіРѕС‚РѕРІРёС‚СЊ С„Р°Р№Р»"\n            }\n        }\n    }\n\n    fun clearChat(peerId: String) {\n        store.clearChat(peerId)\n        _toastMessage.value = "РСЃС‚РѕСЂРёСЏ РѕС‡РёС‰РµРЅР°"\n    }\n}
+package com.airchat.bt
+
+import android.app.Application
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.airchat.bt.ble.BleManager
+import com.airchat.bt.ble.PermissionHelper
+import com.airchat.bt.data.*
+import com.airchat.bt.media.VoicePlayer
+import com.airchat.bt.media.VoiceRecorder
+import com.airchat.bt.service.MessengerService
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.launch
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+    private val app = application
+    private val store = LocalStore.getInstance(app)
+    private val ble = BleManager.getInstance(app)
+    val voiceRecorder = VoiceRecorder(app)
+    val voicePlayer = VoicePlayer()
+
+    val profile: StateFlow<UserProfile> = store.profile
+    val settings: StateFlow<AppSettings> = store.settings
+    val peers: StateFlow<List<Peer>> = store.peers
+    val messages: StateFlow<Map<String, List<ChatMessage>>> = store.messages
+    val meshMessages: StateFlow<List<MeshMessage>> = store.meshMessages
+
+    val nearbyDevices: StateFlow<List<NearbyDevice>> = ble.nearbyDevices
+    val connectedPeerIds: StateFlow<Set<String>> = ble.connectedPeerIds
+    val connectingAddresses: StateFlow<Set<String>> = ble.connectingAddresses
+    val typingModes: StateFlow<Map<String, TypingMode>> = ble.typingModes
+    val transferProgress: StateFlow<Map<String, Float>> = ble.transferProgress
+    val bluetoothEnabled: StateFlow<Boolean> = ble.bluetoothEnabled
+    val isScanning: StateFlow<Boolean> = ble.isScanning
+
+    private val _selectedPeerId = MutableStateFlow<String?>(null)
+    val selectedPeerId: StateFlow<String?> = _selectedPeerId.asStateFlow()
+
+    private val _permissionsGranted = MutableStateFlow(PermissionHelper.hasAllCore(app))
+    val permissionsGranted: StateFlow<Boolean> = _permissionsGranted.asStateFlow()
+
+    private val _toastMessage = MutableStateFlow<String?>(null)
+    val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
+
+    private var pendingOpenAddress: String? = null
+
+    init {
+        viewModelScope.launch {
+            ble.lastError.filterNotNull().collect { err -> _toastMessage.value = err; ble.clearError() }
+        }
+        viewModelScope.launch {
+            ble.nearbyDevices.collect { list ->
+                val targetAddr = pendingOpenAddress ?: return@collect
+                val match = list.firstOrNull { it.address == targetAddr }
+                if (match != null && match.isConnected && match.peerId != null) {
+                    pendingOpenAddress = null
+                    openChat(match.peerId)
+                }
+            }
+        }
+    }
+
+    fun consumeToast() { _toastMessage.value = null }
+    fun postToast(msg: String) { _toastMessage.value = msg }
+
+    fun onPermissionsUpdated() {
+        val granted = PermissionHelper.hasAllCore(app)
+        _permissionsGranted.value = granted
+        ble.refreshBluetoothState()
+        if (granted) { MessengerService.start(app); ble.startAll() }
+    }
+
+    fun refreshScan() {
+        ble.refreshBluetoothState()
+        if (!PermissionHelper.hasAllCore(app)) return
+        MessengerService.start(app)
+        ble.forceRefreshScan()
+    }
+
+    fun saveProfile(nickname: String, colorIndex: Int, emoji: String) {
+        store.saveProfile(nickname, colorIndex, emoji)
+        ble.refreshAdvertisingForProfile()
+    }
+
+    fun updateTheme(accent: ThemeAccent) = store.updateTheme(accent)
+    fun updateWallpaper(wp: ChatWallpaper) = store.updateWallpaper(wp)
+    fun updateDefaultTtl(sec: Int) = store.updateDefaultTtl(sec)
+    fun setPin(pin: String?) {
+        store.setPin(pin)
+        _toastMessage.value = if (pin.isNullOrBlank()) "PIN-код отключён" else "PIN-код установлен"
+    }
+    fun verifyPin(pin: String): Boolean = store.verifyPin(pin)
+    fun wipeAll() {
+        voicePlayer.stop()
+        voiceRecorder.cancel()
+        store.wipeAllData()
+        _selectedPeerId.value = null
+        MessengerService.activePeerId = null
+        _toastMessage.value = "Все чаты и файлы удалены"
+    }
+
+    fun onDeviceClicked(device: NearbyDevice) {
+        if (!device.isAirChatPeer) {
+            _toastMessage.value = "На «${device.displayName}» не запущен AirChat BT"
+            return
+        }
+        if (device.isConnected && device.peerId != null) { openChat(device.peerId); return }
+        pendingOpenAddress = device.address
+        ble.connectToAddress(device.address)
+        _toastMessage.value = "Подключаемся к ${device.displayName}…"
+    }
+
+    fun openChat(peerId: String) {
+        _selectedPeerId.value = peerId
+        MessengerService.activePeerId = peerId
+        val readIds = store.markConversationRead(peerId)
+        readIds.lastOrNull()?.let { ble.sendReadAck(peerId, it) }
+        ble.connectToPeerId(peerId)
+    }
+
+    fun closeChat() {
+        voicePlayer.stop()
+        voiceRecorder.cancel()
+        _selectedPeerId.value?.let { ble.sendTypingMode(it, TypingMode.OFF) }
+        _selectedPeerId.value = null
+        MessengerService.activePeerId = null
+    }
+
+    fun setActiveTab(tab: Int) { MessengerService.activeTab = tab }
+
+    fun sendText(peerId: String, text: String, replyToId: String?, ttlSec: Int) =
+        ble.sendTextMessage(peerId, text, replyToId = replyToId, ttlSec = ttlSec)
+
+    fun sendWave(peerId: String) = ble.sendWave(peerId)
+    fun sendReaction(peerId: String, msgId: String, emoji: String) = ble.sendReaction(peerId, msgId, emoji)
+    fun sendEdit(peerId: String, msgId: String, newText: String) = ble.sendEdit(peerId, msgId, newText)
+    fun sendDelete(peerId: String, msgId: String) = ble.sendDelete(peerId, msgId)
+    fun sendPin(peerId: String, msgId: String?) = ble.sendPin(peerId, msgId)
+    fun sendTypingMode(peerId: String, mode: TypingMode) = ble.sendTypingMode(peerId, mode)
+    fun sendMesh(text: String) = ble.sendMeshBroadcast(text)
+    fun clearMesh() = store.clearMesh()
+
+    fun startVoice(peerId: String) {
+        if (!PermissionHelper.hasAudio(app)) { _toastMessage.value = "Нужно разрешение на микрофон"; return }
+        val ok = voiceRecorder.start(store.createVoiceFile())
+        if (ok) ble.sendTypingMode(peerId, TypingMode.VOICE)
+        else _toastMessage.value = "Не удалось запустить запись"
+    }
+
+    fun finishVoice(peerId: String, replyToId: String?, ttlSec: Int) {
+        ble.sendTypingMode(peerId, TypingMode.OFF)
+        val rec = voiceRecorder.finish() ?: run { _toastMessage.value = "Слишком короткое голосовое"; return }
+        val media = store.wrapVoiceMedia(rec.file, rec.durationMs, rec.waveform)
+        ble.sendMediaMessage(peerId, media, replyToId = replyToId, ttlSec = ttlSec)
+    }
+
+    fun cancelVoice(peerId: String) {
+        ble.sendTypingMode(peerId, TypingMode.OFF)
+        voiceRecorder.cancel()
+    }
+
+    fun retryMessage(msg: ChatMessage) {
+        if (msg.type == MessageType.TEXT) ble.sendTextMessage(msg.peerId, msg.text, replyToId = msg.replyToId, existingMsgId = msg.id)
+        else _toastMessage.value = "Отправь файл/голосовое заново"
+    }
+
+    fun reconnectPeer(peerId: String) {
+        val started = ble.connectToPeerId(peerId)
+        _toastMessage.value = if (started) "Переподключение…" else "Собеседник вне зоны Bluetooth"
+    }
+
+    fun sendMedia(peerId: String, uri: Uri, forceImage: Boolean, replyToId: String?, ttlSec: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            store.prepareOutgoingMedia(uri, forceImage)
+                .onSuccess { media -> ble.sendMediaMessage(peerId, media, replyToId = replyToId, ttlSec = ttlSec) }
+                .onFailure { e -> _toastMessage.value = e.message ?: "Не удалось подготовить файл" }
+        }
+    }
+
+    fun clearChat(peerId: String) {
+        store.clearChat(peerId)
+        _toastMessage.value = "История очищена"
+    }
+
+    override fun onCleared() {
+        voicePlayer.stop()
+        voiceRecorder.cancel()
+        super.onCleared()
+    }
+}
