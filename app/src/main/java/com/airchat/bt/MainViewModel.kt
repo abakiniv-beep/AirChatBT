@@ -34,6 +34,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val transferProgress: StateFlow<Map<String, Float>> = ble.transferProgress
     val bluetoothEnabled: StateFlow<Boolean> = ble.bluetoothEnabled
     val isScanning: StateFlow<Boolean> = ble.isScanning
+    val relayOnline: StateFlow<Boolean> = ble.relayOnline
 
     private val _selectedPeerId = MutableStateFlow<String?>(null)
     val selectedPeerId: StateFlow<String?> = _selectedPeerId.asStateFlow()
@@ -47,6 +48,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var pendingOpenAddress: String? = null
 
     init {
+        ble.startRelayIfEnabled()
         viewModelScope.launch {
             ble.lastError.filterNotNull().collect { err -> _toastMessage.value = err; ble.clearError() }
         }
@@ -87,6 +89,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun updateTheme(accent: ThemeAccent) = store.updateTheme(accent)
     fun updateWallpaper(wp: ChatWallpaper) = store.updateWallpaper(wp)
     fun updateDefaultTtl(sec: Int) = store.updateDefaultTtl(sec)
+    fun setRelayEnabled(enabled: Boolean) { store.updateRelayEnabled(enabled); ble.startRelayIfEnabled() }
+    fun setRelayUrl(url: String) { store.updateRelayUrl(url); ble.startRelayIfEnabled(); _toastMessage.value = "Сервер обновлён" }
+    fun myInviteCode(): String = ble.myInviteCode()
+    fun addContactByInvite(raw: String): Boolean {
+        val res = ble.addContactByInvite(raw)
+        res.onSuccess { peer -> _toastMessage.value = "Добавлен: ${peer.nickname}"; openChat(peer.peerId) }
+            .onFailure { e -> _toastMessage.value = e.message ?: "Неверный код" }
+        return res.isSuccess
+    }
     fun setPin(pin: String?) {
         store.setPin(pin)
         _toastMessage.value = if (pin.isNullOrBlank()) "PIN-код отключён" else "PIN-код установлен"

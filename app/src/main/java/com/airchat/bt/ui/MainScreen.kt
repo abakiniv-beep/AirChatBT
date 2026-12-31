@@ -60,7 +60,15 @@ fun MainScreen(
     onWallpaperChange: (ChatWallpaper) -> Unit,
     onDefaultTtlChange: (Int) -> Unit,
     onSetPin: (String?) -> Unit,
-    onWipeAll: () -> Unit
+    onWipeAll: () -> Unit,
+    relayOnline: Boolean = false,
+    onRelayToggle: (Boolean) -> Unit = {},
+    onRelayUrlChange: (String) -> Unit = {},
+    relayOnline: Boolean = false,
+    myInviteCode: String = "",
+    onAddByInvite: (String) -> Boolean = { false },
+    onRelayToggle: (Boolean) -> Unit = {},
+    onRelayUrlChange: (String) -> Unit = {}
 ) {
     val accent = LocalAccent.current
     var tab by remember { mutableIntStateOf(0) }
@@ -94,8 +102,7 @@ fun MainScreen(
                         Column {
                             Text("AirChat BT v3", color = AppColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 18.sp)
                             Text(
-                                text = if (connectedPeerIds.isNotEmpty()) "Узлов в сети: ${connectedPeerIds.size} • Mesh + E2E"
-                                else "Офлайн-мессенджер • Mesh + E2E",
+                                text = buildString { append(if (connectedPeerIds.isNotEmpty()) "BT: ${connectedPeerIds.size}" else "BT готов"); if (relayOnline) append(" • 🌐 Онлайн") else if (settings.relayEnabled) append(" • Сеть…") },
                                 color = if (connectedPeerIds.isNotEmpty()) accent else AppColors.TextMuted,
                                 fontSize = 11.5.sp
                             )
@@ -190,7 +197,7 @@ fun MainScreen(
                         wallpaper = settings.wallpaper,
                         onSend = onSendMesh
                     )
-                    else -> ChatsTab(peers = peers, connectedPeerIds = connectedPeerIds, onPeerClick = onPeerClick)
+                    else -> ChatsTab(peers = peers, connectedPeerIds = connectedPeerIds, myInviteCode = myInviteCode, onPeerClick = onPeerClick, onAddByInvite = onAddByInvite)
                 }
             }
         }
@@ -210,7 +217,10 @@ fun MainScreen(
             onWallpaperChange = onWallpaperChange,
             onDefaultTtlChange = onDefaultTtlChange,
             onSetPin = onSetPin,
-            onWipeAll = { showSettingsSheet = false; onWipeAll() }
+            onWipeAll = { showSettingsSheet = false; onWipeAll() },
+            relayOnline = relayOnline,
+            onRelayToggle = onRelayToggle,
+            onRelayUrlChange = onRelayUrlChange
         )
     }
 }
@@ -416,19 +426,29 @@ private fun MeshTab(
 }
 
 @Composable
-private fun ChatsTab(peers: List<Peer>, connectedPeerIds: Set<String>, onPeerClick: (Peer) -> Unit) {
-    if (peers.isEmpty()) {
+private fun ChatsTab(peers: List<Peer>, connectedPeerIds: Set<String>, myInviteCode: String, onPeerClick: (Peer) -> Unit, onAddByInvite: (String) -> Boolean) {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val clip = androidx.compose.ui.platform.LocalClipboardManager.current
+    val accent = LocalAccent.current
+    var showAdd by remember { mutableStateOf(false) }
+    var codeDraft by remember { mutableStateOf("") }
+    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+            OutlinedButton(onClick = { clip.setText(androidx.compose.ui.text.AnnotatedString(myInviteCode)); android.widget.Toast.makeText(ctx, "Код скопирован! Отправь другу", android.widget.Toast.LENGTH_SHORT).show() }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(12.dp)) { Text("Мой код", color = accent, fontSize = 13.sp) }
+            Button(onClick = { codeDraft = ""; showAdd = true }, colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = Color(0xFF061314)), modifier = Modifier.weight(1f), shape = RoundedCornerShape(12.dp)) { Text("+ По коду", fontWeight = FontWeight.Bold, fontSize = 13.sp) }
+        }
+        if (showAdd) {
+            AlertDialog(onDismissRequest = { showAdd = false }, containerColor = AppColors.Surface, title = { Text("Добавить по коду", color = AppColors.TextPrimary) }, text = { OutlinedTextField(value = codeDraft, onValueChange = { codeDraft = it }, placeholder = { Text("airchat://…") }, maxLines = 4, modifier = Modifier.fillMaxWidth()) }, confirmButton = { TextButton(onClick = { if (onAddByInvite(codeDraft)) showAdd = false }) { Text("Добавить", color = accent) } }, dismissButton = { TextButton(onClick = { showAdd = false }) { Text("Отмена", color = AppColors.TextSecondary) } })
+        }
+        if (peers.isEmpty()) {
         EmptyBlock("💬", "Чатов пока нет", "Открой вкладку «Радар», найди человека рядом и нажми на него")
     } else {
-        LazyColumn(
-            modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
-            contentPadding = PaddingValues(vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
+        LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(peers, key = { it.peerId }) { peer ->
                 ConversationRow(peer, peer.peerId in connectedPeerIds, onClick = { onPeerClick(peer) }, modifier = Modifier.animateItem())
             }
         }
+    }
     }
 }
 
@@ -650,6 +670,21 @@ private fun SettingsSheet(
                 }
             }
 
+            HorizontalDivider(color = AppColors.Border)
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Связь через интернет (ntfy.sh)", color = AppColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                    Text(if (relayOnline) "Подключено • работает за 75+ км" else if (settings.relayEnabled) "Подключение к серверу…" else "Только Bluetooth / Mesh", color = if (relayOnline) accent else AppColors.TextMuted, fontSize = 12.sp)
+                }
+                Switch(checked = settings.relayEnabled, onCheckedChange = onRelayToggle)
+            }
+            var relayInput by remember(settings.relayUrl) { mutableStateOf(settings.relayUrl) }
+            if (settings.relayEnabled) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = relayInput, onValueChange = { relayInput = it }, label = { Text("Relay URL") }, singleLine = true, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { onRelayUrlChange(relayInput) }) { Text("Ок", color = accent) }
+                }
+            }
             HorizontalDivider(color = AppColors.Border)
 
             Row(

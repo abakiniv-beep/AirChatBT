@@ -78,10 +78,11 @@ class MessengerService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            ble.stopAll(); stopSelf(); return START_NOT_STICKY
+            ble.stopAll(); ble.relay.stop(); stopSelf(); return START_NOT_STICKY
         }
         promoteToForeground(ble.connectedPeerIds.value.size)
         ble.startAll()
+        ble.startRelayIfEnabled()
         return START_STICKY
     }
 

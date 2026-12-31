@@ -51,6 +51,7 @@ class MainActivity : ComponentActivity() {
                 val btEnabled by vm.bluetoothEnabled.collectAsStateWithLifecycle()
                 val permsGranted by vm.permissionsGranted.collectAsStateWithLifecycle()
                 val isScanning by vm.isScanning.collectAsStateWithLifecycle()
+                val relayOnline by vm.relayOnline.collectAsStateWithLifecycle()
                 val selectedPeerId by vm.selectedPeerId.collectAsStateWithLifecycle()
                 val toastMsg by vm.toastMessage.collectAsStateWithLifecycle()
 
@@ -144,7 +145,12 @@ class MainActivity : ComponentActivity() {
                                 onWallpaperChange = { vm.updateWallpaper(it) },
                                 onDefaultTtlChange = { vm.updateDefaultTtl(it) },
                                 onSetPin = { vm.setPin(it) },
-                                onWipeAll = { vm.wipeAll() }
+                                onWipeAll = { vm.wipeAll() },
+                                relayOnline = relayOnline,
+                                myInviteCode = vm.myInviteCode(),
+                                onAddByInvite = { vm.addContactByInvite(it) },
+                                onRelayToggle = { vm.setRelayEnabled(it) },
+                                onRelayUrlChange = { vm.setRelayUrl(it) }
                             )
                         }
                     }

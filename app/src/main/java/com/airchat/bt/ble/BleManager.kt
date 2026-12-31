@@ -7,6 +7,8 @@ import android.content.Context
 import android.os.Build
 import android.os.ParcelUuid
 import com.airchat.bt.crypto.CryptoManager
+import com.airchat.bt.net.NetRelay
+import com.airchat.bt.net.RelayEnvelope
 import com.airchat.bt.data.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -29,6 +31,13 @@ class BleManager private constructor(context: Context) {
     private val appContext = context.applicationContext
     private val store = LocalStore.getInstance(appContext)
     private val crypto = CryptoManager(appContext)
+    val relay = NetRelay(appContext, crypto)
+    val relayOnline: StateFlow<Boolean> = relay.isConnected
+
+    init {
+        relay.onEnvelope = { handleRelayEnvelope(it) }
+        relay.onError = { _lastError.value = it }
+    }
     private val btManager = appContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
     private val adapter: BluetoothAdapter? get() = btManager?.adapter
 
@@ -119,6 +128,116 @@ class BleManager private constructor(context: Context) {
     }
 
     fun clearError() { _lastError.value = null }
+
+    fun startRelayIfEnabled() {
+        val s = store.settings.value
+        if (s.relayEnabled) relay.start(s.relayUrl) else relay.stop()
+    }
+
+    fun myInviteCode(): String = crypto.buildInviteCode(store.profile.value)
+
+    fun addContactByInvite(raw: String): Result<Peer> = runCatching {
+        val inv = crypto.parseInviteCode(raw) ?: error("Неверный код контакта")
+        if (inv.peerId == store.profile.value.peerId) error("Это твой собственный код")
+        val peer = Peer(inv.peerId, inv.nickname, inv.colorIndex, inv.emoji, inv.pubKeyB64, crypto.safetyCode(inv.pubKeyB64), System.currentTimeMillis())
+        store.upsertPeer(peer)
+        scope.launch {
+            if (store.settings.value.relayEnabled) {
+                relay.sendSealed(inv.pubKeyB64, store.profile.value, "HELLO", JSONObject())
+            }
+        }
+        peer
+    }
+
+    private fun canUseRelayFor(peerId: String): Boolean {
+        if (!store.settings.value.relayEnabled) return false
+        val p = store.getPeer(peerId) ?: return false
+        return p.pubKeyB64.length >= 40
+    }
+
+    private fun handleRelayEnvelope(env: RelayEnvelope) {
+        scope.launch {
+            if (env.senderPeerId == store.profile.value.peerId) return@launch
+            store.upsertPeer(
+                Peer(env.senderPeerId, env.senderNick, env.senderColor, env.senderEmoji, env.senderPubKey, crypto.safetyCode(env.senderPubKey), System.currentTimeMillis())
+            )
+            val b = env.body
+            when (env.type) {
+                "HELLO" -> Unit
+                "TEXT" -> {
+                    val msgId = b.getString("msgId")
+                    val ttlSec = b.optInt("ttlSec", 0)
+                    val exp = if (ttlSec > 0) System.currentTimeMillis() + ttlSec * 1000L else 0L
+                    val msg = ChatMessage(msgId, env.senderPeerId, false, MessageType.TEXT, b.getString("text"), timestamp = b.optLong("ts", System.currentTimeMillis()), status = MessageStatus.DELIVERED, replyToId = b.optString("replyToId", "").ifEmpty { null }, expiresAt = exp)
+                    store.insertMessage(msg, markUnread = true)
+                    onIncomingMessage?.invoke(msg, env.senderNick)
+                    relay.sendSealed(env.senderPubKey, store.profile.value, "ACK", JSONObject().put("msgId", msgId).put("status", "DELIVERED"))
+                }
+                "WAVE" -> {
+                    val msgId = b.optString("msgId", UUID.randomUUID().toString())
+                    val msg = ChatMessage(msgId, env.senderPeerId, false, MessageType.WAVE, "👋", timestamp = b.optLong("ts", System.currentTimeMillis()), status = MessageStatus.DELIVERED)
+                    store.insertMessage(msg, markUnread = true)
+                    onWaveReceived?.invoke(env.senderPeerId, env.senderNick)
+                    relay.sendSealed(env.senderPubKey, store.profile.value, "ACK", JSONObject().put("msgId", msgId).put("status", "DELIVERED"))
+                }
+                "ACK" -> {
+                    val msgId = b.getString("msgId")
+                    if (b.optString("status") == "READ") store.markOutgoingReadUpTo(env.senderPeerId, msgId)
+                    else store.updateMessageStatus(msgId, MessageStatus.DELIVERED)
+                }
+                "REACT" -> store.setReaction(b.getString("msgId"), env.senderPeerId, b.optString("emoji", ""))
+                "EDIT" -> store.editMessage(b.getString("msgId"), b.getString("newText"))
+                "DEL" -> store.deleteMessage(b.getString("msgId"))
+                "PIN" -> store.setPinned(env.senderPeerId, b.optString("msgId", "").ifEmpty { null })
+                "MEDIA" -> {
+                    val msgId = b.getString("msgId")
+                    val url = b.optString("url", "")
+                    val keyB64 = b.optString("key", "")
+                    if (url.isEmpty() || keyB64.isEmpty()) return@launch
+                    updateProgress(msgId, 0.3f)
+                    val bytes = relay.downloadEncryptedBlob(url, keyB64)
+                    updateProgress(msgId, null)
+                    if (bytes == null) return@launch
+                    val fileName = store.sanitizeFileName(b.optString("fileName", "file.bin"))
+                    val outFile = store.createIncomingFile(b.optString("fileId", msgId.take(12)), fileName)
+                    outFile.writeBytes(bytes)
+                    val isVoice = b.optBoolean("isVoice", false)
+                    val isImage = b.optBoolean("isImage", false)
+                    val type = when { isVoice -> MessageType.VOICE; isImage -> MessageType.IMAGE; else -> MessageType.FILE }
+                    val ttlSec = b.optInt("ttlSec", 0)
+                    val exp = if (ttlSec > 0) System.currentTimeMillis() + ttlSec * 1000L else 0L
+                    val msg = ChatMessage(msgId, env.senderPeerId, false, type, "", outFile.absolutePath, fileName, b.optString("mime", "application/octet-stream"), outFile.length(), b.optLong("ts", System.currentTimeMillis()), MessageStatus.DELIVERED, b.optString("replyToId", "").ifEmpty { null }, durationMs = b.optLong("durationMs", 0L), waveform = b.optString("waveform", ""), expiresAt = exp)
+                    store.insertMessage(msg, markUnread = true)
+                    onIncomingMessage?.invoke(msg, env.senderNick)
+                    relay.sendSealed(env.senderPubKey, store.profile.value, "ACK", JSONObject().put("msgId", msgId).put("status", "DELIVERED"))
+                }
+            }
+        }
+    }
+
+    private suspend fun sendRelayMedia(peerId: String, media: PreparedMedia, msgId: String, ts: Long, replyToId: String?, ttlSec: Int): Boolean {
+        val peer = store.getPeer(peerId) ?: return false
+        updateProgress(msgId, 0.25f)
+        val blob = relay.uploadEncryptedBlob(media.file.readBytes()) ?: run { updateProgress(msgId, null); return false }
+        updateProgress(msgId, 0.8f)
+        val body = JSONObject()
+            .put("msgId", msgId)
+            .put("fileId", media.fileId)
+            .put("fileName", media.fileName)
+            .put("mime", media.mimeType)
+            .put("isImage", media.isImage)
+            .put("isVoice", media.isVoice)
+            .put("durationMs", media.durationMs)
+            .put("waveform", media.waveform)
+            .put("replyToId", replyToId ?: "")
+            .put("ttlSec", ttlSec)
+            .put("ts", ts)
+            .put("url", blob.first)
+            .put("key", blob.second)
+        val ok = relay.sendSealed(peer.pubKeyB64, store.profile.value, "MEDIA", body)
+        updateProgress(msgId, null)
+        return ok
+    }
 
     fun refreshBluetoothState() {
         _bluetoothEnabled.value = adapter?.isEnabled == true
@@ -341,12 +460,15 @@ class BleManager private constructor(context: Context) {
     }
 
     fun sendReadAck(peerId: String, msgId: String) {
-        val link = getReadyLink(peerId) ?: return
-        val key = link.sharedKey ?: return
+        val link = getReadyLink(peerId)
+        val key = link?.sharedKey
         scope.launch {
-            val payload = JSONObject().put("msgId", msgId).put("status", "READ")
-                .toString().toByteArray(Charsets.UTF_8)
-            sendFrame(link, FrameType.ENC_ACK, crypto.encrypt(key, payload))
+            if (link != null && key != null) {
+                val payload = JSONObject().put("msgId", msgId).put("status", "READ").toString().toByteArray(Charsets.UTF_8)
+                sendFrame(link, FrameType.ENC_ACK, crypto.encrypt(key, payload))
+            } else if (canUseRelayFor(peerId)) {
+                store.getPeer(peerId)?.let { relay.sendSealed(it.pubKeyB64, store.profile.value, "ACK", JSONObject().put("msgId", msgId).put("status", "READ")) }
+            }
         }
     }
 
@@ -357,12 +479,13 @@ class BleManager private constructor(context: Context) {
         scope.launch {
             val link = awaitLink(peerId)
             val key = link?.sharedKey
-            if (link == null || key == null) {
-                store.updateMessageStatus(msgId, MessageStatus.FAILED)
-                return@launch
-            }
-            val payload = JSONObject().put("msgId", msgId).put("ts", ts).toString().toByteArray(Charsets.UTF_8)
-            val ok = sendFrame(link, FrameType.ENC_WAVE, crypto.encrypt(key, payload))
+            val ok = if (link != null && key != null) {
+                val payload = JSONObject().put("msgId", msgId).put("ts", ts).toString().toByteArray(Charsets.UTF_8)
+                sendFrame(link, FrameType.ENC_WAVE, crypto.encrypt(key, payload))
+            } else if (canUseRelayFor(peerId)) {
+                val p = store.getPeer(peerId)!!
+                relay.sendSealed(p.pubKeyB64, store.profile.value, "WAVE", JSONObject().put("msgId", msgId).put("ts", ts))
+            } else false
             store.updateMessageStatus(msgId, if (ok) MessageStatus.SENT else MessageStatus.FAILED)
         }
     }
@@ -370,12 +493,16 @@ class BleManager private constructor(context: Context) {
     fun sendReaction(peerId: String, msgId: String, emoji: String) {
         val myId = store.profile.value.peerId
         store.setReaction(msgId, myId, emoji)
-        val link = getReadyLink(peerId) ?: return
-        val key = link.sharedKey ?: return
+        val link = getReadyLink(peerId)
+        val key = link?.sharedKey
         val current = store.messages.value[peerId]?.firstOrNull { it.id == msgId }?.reactions?.get(myId) ?: ""
         scope.launch {
-            val payload = JSONObject().put("msgId", msgId).put("emoji", current).toString().toByteArray(Charsets.UTF_8)
-            sendFrame(link, FrameType.ENC_REACTION, crypto.encrypt(key, payload))
+            if (link != null && key != null) {
+                val payload = JSONObject().put("msgId", msgId).put("emoji", current).toString().toByteArray(Charsets.UTF_8)
+                sendFrame(link, FrameType.ENC_REACTION, crypto.encrypt(key, payload))
+            } else if (canUseRelayFor(peerId)) {
+                store.getPeer(peerId)?.let { relay.sendSealed(it.pubKeyB64, store.profile.value, "REACT", JSONObject().put("msgId", msgId).put("emoji", current)) }
+            }
         }
     }
 
@@ -383,31 +510,43 @@ class BleManager private constructor(context: Context) {
         val clean = newText.trim()
         if (clean.isEmpty()) return
         store.editMessage(msgId, clean)
-        val link = getReadyLink(peerId) ?: return
-        val key = link.sharedKey ?: return
+        val link = getReadyLink(peerId)
+        val key = link?.sharedKey
         scope.launch {
-            val payload = JSONObject().put("msgId", msgId).put("newText", clean).toString().toByteArray(Charsets.UTF_8)
-            sendFrame(link, FrameType.ENC_EDIT, crypto.encrypt(key, payload))
+            if (link != null && key != null) {
+                val payload = JSONObject().put("msgId", msgId).put("newText", clean).toString().toByteArray(Charsets.UTF_8)
+                sendFrame(link, FrameType.ENC_EDIT, crypto.encrypt(key, payload))
+            } else if (canUseRelayFor(peerId)) {
+                store.getPeer(peerId)?.let { relay.sendSealed(it.pubKeyB64, store.profile.value, "EDIT", JSONObject().put("msgId", msgId).put("newText", clean)) }
+            }
         }
     }
 
     fun sendDelete(peerId: String, msgId: String) {
         store.deleteMessage(msgId)
-        val link = getReadyLink(peerId) ?: return
-        val key = link.sharedKey ?: return
+        val link = getReadyLink(peerId)
+        val key = link?.sharedKey
         scope.launch {
-            val payload = JSONObject().put("msgId", msgId).toString().toByteArray(Charsets.UTF_8)
-            sendFrame(link, FrameType.ENC_DELETE, crypto.encrypt(key, payload))
+            if (link != null && key != null) {
+                val payload = JSONObject().put("msgId", msgId).toString().toByteArray(Charsets.UTF_8)
+                sendFrame(link, FrameType.ENC_DELETE, crypto.encrypt(key, payload))
+            } else if (canUseRelayFor(peerId)) {
+                store.getPeer(peerId)?.let { relay.sendSealed(it.pubKeyB64, store.profile.value, "DEL", JSONObject().put("msgId", msgId)) }
+            }
         }
     }
 
     fun sendPin(peerId: String, msgId: String?) {
         store.setPinned(peerId, msgId)
-        val link = getReadyLink(peerId) ?: return
-        val key = link.sharedKey ?: return
+        val link = getReadyLink(peerId)
+        val key = link?.sharedKey
         scope.launch {
-            val payload = JSONObject().put("msgId", msgId ?: "").toString().toByteArray(Charsets.UTF_8)
-            sendFrame(link, FrameType.ENC_PIN, crypto.encrypt(key, payload))
+            if (link != null && key != null) {
+                val payload = JSONObject().put("msgId", msgId ?: "").toString().toByteArray(Charsets.UTF_8)
+                sendFrame(link, FrameType.ENC_PIN, crypto.encrypt(key, payload))
+            } else if (canUseRelayFor(peerId)) {
+                store.getPeer(peerId)?.let { relay.sendSealed(it.pubKeyB64, store.profile.value, "PIN", JSONObject().put("msgId", msgId ?: "")) }
+            }
         }
     }
 
@@ -468,18 +607,13 @@ class BleManager private constructor(context: Context) {
         scope.launch {
             val link = awaitLink(peerId)
             val key = link?.sharedKey
-            if (link == null || key == null) {
-                store.updateMessageStatus(msgId, MessageStatus.FAILED)
-                return@launch
-            }
-            val json = JSONObject()
-                .put("msgId", msgId)
-                .put("text", clean)
-                .put("ts", ts)
-                .put("replyToId", replyToId ?: "")
-                .put("ttlSec", ttlSec)
-                .toString().toByteArray(Charsets.UTF_8)
-            val ok = sendFrame(link, FrameType.ENC_TEXT, crypto.encrypt(key, json))
+            val jsonObj = JSONObject().put("msgId", msgId).put("text", clean).put("ts", ts).put("replyToId", replyToId ?: "").put("ttlSec", ttlSec)
+            val ok = if (link != null && key != null) {
+                sendFrame(link, FrameType.ENC_TEXT, crypto.encrypt(key, jsonObj.toString().toByteArray(Charsets.UTF_8)))
+            } else if (canUseRelayFor(peerId)) {
+                val p = store.getPeer(peerId)!!
+                relay.sendSealed(p.pubKeyB64, store.profile.value, "TEXT", jsonObj)
+            } else false
             store.updateMessageStatus(msgId, if (ok) MessageStatus.SENT else MessageStatus.FAILED)
         }
     }
@@ -516,7 +650,10 @@ class BleManager private constructor(context: Context) {
             val link = awaitLink(peerId)
             val key = link?.sharedKey
             if (link == null || key == null) {
-                store.updateMessageStatus(msgId, MessageStatus.FAILED)
+                if (canUseRelayFor(peerId)) {
+                    val ok = sendRelayMedia(peerId, media, msgId, ts, replyToId, ttlSec)
+                    store.updateMessageStatus(msgId, if (ok) MessageStatus.SENT else MessageStatus.FAILED)
+                } else store.updateMessageStatus(msgId, MessageStatus.FAILED)
                 return@launch
             }
             updateProgress(msgId, 0.01f)

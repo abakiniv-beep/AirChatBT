@@ -89,7 +89,9 @@ class LocalStore private constructor(context: Context) {
             theme = runCatching { ThemeAccent.valueOf(themeName ?: "") }.getOrDefault(ThemeAccent.TEAL),
             wallpaper = runCatching { ChatWallpaper.valueOf(wallName ?: "") }.getOrDefault(ChatWallpaper.DOTS),
             pinHash = prefs.getString("pin_hash", null),
-            defaultTtlSec = prefs.getInt("default_ttl", 0)
+            defaultTtlSec = prefs.getInt("default_ttl", 0),
+            relayEnabled = prefs.getBoolean("relay_enabled", true),
+            relayUrl = prefs.getString("relay_url", "https://ntfy.sh") ?: "https://ntfy.sh"
         )
     }
 
@@ -105,6 +107,17 @@ class LocalStore private constructor(context: Context) {
 
     fun updateDefaultTtl(ttlSec: Int) {
         prefs.edit().putInt("default_ttl", ttlSec).apply()
+        _settings.value = loadSettings()
+    }
+
+    fun updateRelayEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("relay_enabled", enabled).apply()
+        _settings.value = loadSettings()
+    }
+
+    fun updateRelayUrl(url: String) {
+        val clean = url.trim().trimEnd('/').ifEmpty { "https://ntfy.sh" }
+        prefs.edit().putString("relay_url", clean).apply()
         _settings.value = loadSettings()
     }
 
