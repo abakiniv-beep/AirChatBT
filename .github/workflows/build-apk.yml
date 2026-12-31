@@ -37,30 +37,24 @@ jobs:
                   text = raw.decode('utf-8')
                   if any(m in text for m in markers):
                       out_lines = []
-                      fixed_count = 0
                       for line in text.split('\n'):
                           if any(ord(c) >= 0x80 for c in line):
                               candidate = re.sub(r'Р[\u0098\ufffd?](?=[РСувВ])', 'Р\u0098', line)
                               candidate = candidate.replace('Р\ufffd', 'Р\u0098')
                               try:
-                                  decoded = b''.join(rev[c] for c in candidate).decode('utf-8')
-                                  out_lines.append(decoded)
-                                  fixed_count += 1
+                                  out_lines.append(b''.join(rev[c] for c in candidate).decode('utf-8'))
                               except Exception as e:
                                   failed.append(f'{p}: {e} | {repr(line[:120])}')
                                   out_lines.append(line)
                           else:
                               out_lines.append(line)
                       text = '\n'.join(out_lines)
-                      print(f'FIXED {fixed_count} lines in {p}')
                   p.write_text(text, encoding='utf-8')
 
           if failed:
-              print('FAILED LINES:')
               for item in failed[:20]:
-                  print(' ', item)
+                  print('FAILED:', item)
               sys.exit(1)
-
           print('VERIFY: ALL FILES CLEAN UTF-8!')
           EOF
 
@@ -84,12 +78,12 @@ jobs:
       - name: Build Debug APK
         run: gradle assembleDebug --stacktrace
 
-      - name: Rename APK to v3
-        run: cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/AirChat-BT-v3.apk
+      - name: Rename APK to v4
+        run: cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/AirChat-BT-v4.apk
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: AirChat-BT-v3
-          path: app/build/outputs/apk/debug/AirChat-BT-v3.apk
+          name: AirChat-BT-v4
+          path: app/build/outputs/apk/debug/AirChat-BT-v4.apk
           if-no-files-found: error
