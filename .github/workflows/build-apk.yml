@@ -58,6 +58,54 @@ jobs:
           print('VERIFY: ALL FILES CLEAN UTF-8!')
           EOF
 
+      - name: Patch v4 Models and MainScreen
+        run: |
+          python3 - <<'EOF'
+          import pathlib
+
+          mp = pathlib.Path('app/src/main/java/com/airchat/bt/data/Models.kt')
+          m = mp.read_text(encoding='utf-8')
+          if 'relayEnabled' not in m:
+              m = m.replace(
+                  'val defaultTtlSec: Int = 0',
+                  'val defaultTtlSec: Int = 0,\n    val relayEnabled: Boolean = true,\n    val relayUrl: String = "https://ntfy.sh"'
+              )
+              mp.write_text(m, encoding='utf-8')
+              print('PATCHED Models.kt')
+
+          sp = pathlib.Path('app/src/main/java/com/airchat/bt/ui/MainScreen.kt')
+          s = sp.read_text(encoding='utf-8')
+          bad = (
+              '    onWipeAll: () -> Unit,\n'
+              '    relayOnline: Boolean = false,\n'
+              '    onRelayToggle: (Boolean) -> Unit = {},\n'
+              '    onRelayUrlChange: (String) -> Unit = {},\n'
+              '    relayOnline: Boolean = false,'
+          )
+          good = (
+              '    onWipeAll: () -> Unit,\n'
+              '    relayOnline: Boolean = false,'
+          )
+          if bad in s:
+              s = s.replace(bad, good, 1)
+              print('REMOVED DUPES FROM MainScreen')
+
+          idx = s.find('private fun SettingsSheet(')
+          if idx != -1:
+              end_paren = s.find(') {', idx)
+              sig = s[idx:end_paren]
+              if 'relayOnline:' not in sig:
+                  new_sig = sig.replace(
+                      '    onWipeAll: () -> Unit',
+                      '    onWipeAll: () -> Unit,\n    relayOnline: Boolean = false,\n    onRelayToggle: (Boolean) -> Unit = {},\n    onRelayUrlChange: (String) -> Unit = {}',
+                      1
+                  )
+                  s = s[:idx] + new_sig + s[end_paren:]
+                  print('ADDED RELAY PARAMS TO SettingsSheet')
+
+          sp.write_text(s, encoding='utf-8')
+          EOF
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
